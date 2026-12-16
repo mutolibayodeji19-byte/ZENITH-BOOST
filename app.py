@@ -1,156 +1,124 @@
-import os
-import hmac
+import csv
+import io
 import json
+import os
+import threading
+import time
+import uuid
 from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
 
-from flask import Flask, request, jsonify, send_from_directory, session
+from flask import Flask, Response, jsonify, request, send_from_directory, session
 from flask_sqlalchemy import SQLAlchemy
-from werkzeug.security import generate_password_hash, check_password_hash
+from sqlalchemy import inspect, text
+from werkzeug.security import check_password_hash, generate_password_hash
 
-# =========================================================
-# APP CONFIGURATION
-# =========================================================
-
+API_BASE = "https://www.lytax.name.ng/api/v1"
+CACHE_SECONDS = 110
 app = Flask(__name__, static_folder=".", static_url_path="")
-
-database_url = os.environ.get("DATABASE_URL", "sqlite:///zenith_boost.db")
-
-if database_url.startswith("postgres://"):
-    database_url = database_url.replace(
-        "postgres://", "postgresql+psycopg://", 1
-    )
-elif database_url.startswith("postgresql://"):
-    database_url = database_url.replace(
-        "postgresql://", "postgresql+psycopg://", 1
-    )
-
+DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///zenith_boost.db")
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 app.config.update(
     SECRET_KEY=os.environ.get("SECRET_KEY"),
-    SQLALCHEMY_DATABASE_URI=database_url,
+    SQLALCHEMY_DATABASE_URI=DATABASE_URL,
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True},
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE="None",
-    SESSION_COOKIE_SECURE=True
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "true").lower() == "true",
 )
-
-ALLOWED_FRONTENDS = {
-    "https://zenith-boost.onrender.com",
-    "https://hoppscotch.io"
-}
-@app.after_request
-def add_cors_headers(response):
-    origin = request.headers.get("Origin")
-
-    if origin in ALLOWED_FRONTENDS:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Admin-Key"
-        response.headers["Access-Control-Max-Age"] = "600"
-        response.headers["Vary"] = "Origin"
-
-    return response
-
-
 if not app.config["SECRET_KEY"]:
     raise RuntimeError("SECRET_KEY environment variable is missing.")
+if not os.environ.get("API_KEY"):
+    app.logger.warning("API_KEY is not configured; API-backed features will remain unavailable.")
 
 db = SQLAlchemy(app)
 
-# =========================================================
-# SERVICE CATALOG
-# =========================================================
 
-SERVICES = {
-    "instagram": ["Likes", "Followers", "Comments"],
-    "tiktok": ["Likes", "Followers", "Comments"],
-    "facebook": ["Likes", "Followers", "Comments"],
-    "youtube": ["Likes", "Subscribers", "Comments"],
-    "telegram": ["Members", "Post Views"],
-    "x": ["Followers", "Likes", "Comments"]
-}
+def utcnow():
+    return datetime.now(timezone.utc)
 
-ALLOWED_DOMAINS = {
-    "instagram": ["instagram.com", "www.instagram.com"],
-    "tiktok": ["tiktok.com", "www.tiktok.com", "vm.tiktok.com"],
-    "facebook": ["facebook.com", "www.facebook.com", "fb.watch"],
-    "youtube": ["youtube.com", "www.youtube.com", "youtu.be"],
-    "telegram": ["t.me", "telegram.me"],
-    "x": ["x.com", "www.x.com", "twitter.com", "www.twitter.com"]
-}
-
-# =========================================================
-# DATABASE MODELS
-# Existing table and column names are retained.
-# =========================================================
 
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(40), unique=True, nullable=False)
     email = db.Column(db.String(120), unique=True, nullable=False)
     password = db.Column(db.String(255), nullable=False)
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc)
-    )
+    is_admin = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
 
 
 class Order(db.Model):
     id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(
-        db.Integer, db.ForeignKey("user.id"), nullable=False
-    )
-    platform = db.Column(db.String(30), nullable=False)
-    service = db.Column(db.String(30), nullable=False)
-    link = db.Column(db.String(500), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    platform = db.Column(db.String(40), nullable=False)
+    service = db.Column(db.String(180), nullable=False)
+    link = db.Column(db.String(1000), nullable=False)
     quantity = db.Column(db.Integer, nullable=False)
-    status = db.Column(db.String(30), default="Pending")
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc)
-    )
+    status = db.Column(db.String(60), nullable=False, default="Submitting")
+    request_id = db.Column(db.String(36), unique=True, nullable=False)
+    upstream_order_id = db.Column(db.String(100), unique=True)
+    charge = db.Column(db.Float)
+    customer_total = db.Column(db.Float)
+    provider_service_id = db.Column(db.String(100))
+    remains = db.Column(db.Integer)
+    comments = db.Column(db.Text)
+    started_at = db.Column(db.String(80))
+    finished_at = db.Column(db.String(80))
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+
+class Service(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    service_key = db.Column(db.String(100), unique=True, nullable=False)
+    platform = db.Column(db.String(60), nullable=False)
+    name = db.Column(db.String(180), nullable=False)
+    category = db.Column(db.String(100), nullable=False)
+    min_quantity = db.Column(db.Integer, default=1, nullable=False)
+    max_quantity = db.Column(db.Integer, default=100000000, nullable=False)
+    price_per_1000 = db.Column(db.Float, default=0, nullable=False)
+    fulfillment_type = db.Column(db.String(30), default="api", nullable=False)
+    provider_service_id = db.Column(db.String(100))
+    refill = db.Column(db.Boolean, default=False, nullable=False)
+    currency = db.Column(db.String(8), default="NGN", nullable=False)
+    active = db.Column(db.Boolean, default=True, nullable=False)
+
+
+class Setting(db.Model):
+    key = db.Column(db.String(80), primary_key=True)
+    value = db.Column(db.String(255), nullable=False)
 
 
 class PaymentVerification(db.Model):
     id = db.Column(db.Integer, primary_key=True)
-    order_id = db.Column(
-        db.Integer, db.ForeignKey("order.id"),
-        unique=True, nullable=False
-    )
-    status = db.Column(db.String(30), default="Unverified")
+    order_id = db.Column(db.Integer, db.ForeignKey("order.id"), unique=True, nullable=False)
+    status = db.Column(db.String(30), default="Pending", nullable=False)
+    payment_code = db.Column(db.String(32), unique=True, nullable=False)
+    amount = db.Column(db.Float, nullable=False, default=0)
     payment_reference = db.Column(db.String(150))
+    sender_name = db.Column(db.String(120))
+    payment_note = db.Column(db.String(500))
     admin_note = db.Column(db.Text)
+    submitted_at = db.Column(db.DateTime(timezone=True))
     verified_at = db.Column(db.DateTime(timezone=True))
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc)
-    )
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
 
 
 class Fulfillment(db.Model):
     id = db.Column(db.Integer, primary_key=True)
-    order_id = db.Column(
-        db.Integer, db.ForeignKey("order.id"),
-        nullable=False, unique=True
-    )
-    mode = db.Column(db.String(30), nullable=False)
+    order_id = db.Column(db.Integer, db.ForeignKey("order.id"), nullable=False, unique=True)
+    mode = db.Column(db.String(30), nullable=False, default="api")
     status = db.Column(db.String(30), default="Queued")
     provider = db.Column(db.String(100))
     campaign_notes = db.Column(db.Text)
     evidence_url = db.Column(db.String(500))
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc)
-    )
-    updated_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc)
-    )
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    updated_at = db.Column(db.DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class FulfillmentLog(db.Model):
@@ -158,803 +126,635 @@ class FulfillmentLog(db.Model):
     order_id = db.Column(db.Integer, nullable=False)
     action = db.Column(db.String(100), nullable=False)
     details = db.Column(db.Text)
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc)
-    )
-class Service(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    service_key = db.Column(db.String(100), unique=True, nullable=False)
-    platform = db.Column(db.String(30), nullable=False)
-    name = db.Column(db.String(100), nullable=False)
-    category = db.Column(db.String(50), nullable=False)
-    min_quantity = db.Column(db.Integer, default=1, nullable=False)
-    max_quantity = db.Column(db.Integer, default=100000, nullable=False)
-    price_per_1000 = db.Column(db.Float, default=0, nullable=False)
-    fulfillment_type = db.Column(db.String(30), nullable=False)
-    provider_service_id = db.Column(db.String(100))
-    active = db.Column(db.Boolean, default=False, nullable=False)
-    created_at = db.Column(
-        db.DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc)
-    )
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
 
 with app.app_context():
     db.create_all()
+    migrations = {
+        "user": {"is_admin": "BOOLEAN NOT NULL DEFAULT FALSE"},
+        "order": {
+            "request_id": "VARCHAR(36)", "upstream_order_id": "VARCHAR(100)",
+            "charge": "FLOAT", "customer_total": "FLOAT", "provider_service_id": "VARCHAR(100)", "remains": "INTEGER", "comments": "TEXT", "started_at": "VARCHAR(80)",
+            "finished_at": "VARCHAR(80)",
+        },
+        "service": {"refill": "BOOLEAN NOT NULL DEFAULT FALSE", "currency": "VARCHAR(8) NOT NULL DEFAULT 'NGN'"},
+        "payment_verification": {
+            "payment_code": "VARCHAR(32)", "amount": "FLOAT NOT NULL DEFAULT 0",
+            "sender_name": "VARCHAR(120)", "payment_note": "VARCHAR(500)", "submitted_at": "TIMESTAMP"
+        },
+    }
+    inspector = inspect(db.engine)
+    for table, columns in migrations.items():
+        existing = {c["name"] for c in inspector.get_columns(table)}
+        for name, definition in columns.items():
+            if name not in existing:
+                db.session.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {definition}'))
+    db.session.commit()
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN service TYPE VARCHAR(255)'))
+        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN platform TYPE VARCHAR(60)'))
+        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN link TYPE VARCHAR(1000)'))
+        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN status TYPE VARCHAR(60)'))
+        db.session.execute(text('ALTER TABLE service ALTER COLUMN name TYPE VARCHAR(180)'))
+        db.session.execute(text('ALTER TABLE service ALTER COLUMN platform TYPE VARCHAR(60)'))
+        db.session.execute(text('ALTER TABLE service ALTER COLUMN category TYPE VARCHAR(100)'))
+    db.session.commit()
+    db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_order_request_id ON "order" (request_id)'))
+    db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_order_upstream_id ON "order" (upstream_order_id)'))
+    db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_code ON payment_verification (payment_code)'))
+    db.session.commit()
+    admin_email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    if admin_email:
+        owner = User.query.filter_by(email=admin_email).first()
+        if owner and not owner.is_admin:
+            owner.is_admin = True
+            db.session.commit()
 
-# =========================================================
-# COMMON HELPERS
-# =========================================================
 
-def response(message, http_status=200, **extra):
-    return jsonify({"message": message, **extra}), http_status
+_catalog_lock = threading.Lock()
+_catalog_cache = {"expires": 0, "items": None}
+
+
+def provider_error_message(code, payload=None):
+    payload = payload or {}
+    if code == 400:
+        return str(payload.get("error") or "The service refused this order.")
+    return {
+        401: "The service connection could not authenticate. Contact the panel owner.",
+        402: "The panel's service balance is insufficient. Please contact the panel owner to fund the balance.",
+        403: "The service connection is unavailable. Contact the panel owner.",
+        409: "The service account is temporarily unavailable. Contact the panel owner.",
+        429: "Too many requests. Please wait a moment and try again.",
+        503: "Services are temporarily unavailable. Please try again shortly.",
+    }.get(code, "The request could not be completed. Please try again later.")
+
+
+def api_call(path, method="GET", body=None):
+    key = os.environ.get("API_KEY", "").strip()
+    if not key:
+        return None, {"status": 503, "message": "The service connection is not configured yet.", "retry_safe": True}
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = Request(API_BASE + path, data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=25) as result:
+            payload = json.loads(result.read().decode("utf-8"))
+            return payload, None
+    except HTTPError as exc:
+        try:
+            payload = json.loads(exc.read().decode("utf-8"))
+        except Exception:
+            payload = {}
+        code = exc.code
+        message = provider_error_message(code, payload)
+        return None, {"status": code, "message": message, "retry_safe": True}
+    except (URLError, TimeoutError):
+        return None, {"status": 503, "message": "Could not connect to the service. The submission may still be processing; check your orders before retrying.", "retry_safe": False}
+    except (ValueError, UnicodeDecodeError):
+        return None, {"status": 502, "message": "The service returned an invalid response."}
+
+
+def markup_percent():
+    row = db.session.get(Setting, "markup_percent")
+    try:
+        return max(0.0, float(row.value)) if row else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def selling_price(provider_price):
+    return round(float(provider_price) * (1 + markup_percent() / 100), 4)
+
+
+def refresh_catalog(force=False):
+    now = time.monotonic()
+    with _catalog_lock:
+        if not force and _catalog_cache["items"] is not None and now < _catalog_cache["expires"]:
+            return _catalog_cache["items"], None
+        payload, error = api_call("/services")
+        if error:
+            if _catalog_cache["items"] is not None:
+                return _catalog_cache["items"], None
+            return None, error
+        remote = payload.get("services")
+        if not isinstance(remote, list):
+            return None, {"status": 502, "message": "The service catalogue response was invalid."}
+        normalized = []
+        for item in remote:
+            try:
+                sid = str(item["id"])
+                price = float(item["price_per_1000"])
+                row = Service.query.filter_by(service_key=sid).first()
+                if row is None:
+                    row = Service(service_key=sid, platform=str(item.get("platform") or "Other"), name=str(item.get("name") or "Service"), category=str(item.get("category") or "Other"), min_quantity=int(item.get("min") or 1), max_quantity=int(item.get("max") or 100000000), price_per_1000=price, provider_service_id=sid, refill=bool(item.get("refill")), currency=str(item.get("currency") or "NGN"), active=True)
+                    db.session.add(row)
+                else:
+                    row.platform = str(item.get("platform") or "Other")
+                    row.name = str(item.get("name") or "Service")
+                    row.category = str(item.get("category") or "Other")
+                    row.min_quantity = int(item.get("min") or 1)
+                    row.max_quantity = int(item.get("max") or 100000000)
+                    row.price_per_1000 = price
+                    row.provider_service_id = sid
+                    row.refill = bool(item.get("refill"))
+                    row.currency = str(item.get("currency") or "NGN")
+                    row.active = True
+                normalized.append({"id": sid, "name": row.name, "platform": row.platform, "category": row.category, "price_per_1000": selling_price(price), "base_price_per_1000": price, "currency": row.currency, "min": row.min_quantity, "max": row.max_quantity, "refill": row.refill})
+            except (KeyError, TypeError, ValueError):
+                continue
+        db.session.commit()
+        _catalog_cache["items"] = normalized
+        _catalog_cache["expires"] = now + CACHE_SECONDS
+        return normalized, None
 
 
 def current_user():
-    user_id = session.get("user_id")
-    return db.session.get(User, user_id) if user_id else None
+    uid = session.get("user_id")
+    return db.session.get(User, uid) if uid else None
 
 
-def require_login():
+def auth_required():
     user = current_user()
-    if not user:
-        return None, response("Please log in first.", 401)
+    if user is None:
+        return None, (jsonify({"message": "Please log in first."}), 401)
     return user, None
 
 
-def require_admin():
-    configured_key = os.environ.get("ADMIN_API_KEY")
-    supplied_key = request.headers.get("X-Admin-Key", "")
-
-    if not configured_key:
-        return response("Admin API is not configured.", 503)
-
-    if not hmac.compare_digest(
-        supplied_key.encode("utf-8"),
-        configured_key.encode("utf-8")
-    ):
-        return response("Unauthorized admin request.", 401)
-
-    return None
+def admin_required():
+    user, error = auth_required()
+    if error:
+        return None, error
+    if not user.is_admin:
+        return None, (jsonify({"message": "Administrator access required."}), 403)
+    return user, None
 
 
-def log_action(order_id, action, details=None):
-    db.session.add(FulfillmentLog(
-        order_id=order_id,
-        action=action,
-        details=details
-    ))
+def order_json(order):
+    payment = PaymentVerification.query.filter_by(order_id=order.id).first()
+    return {"id": order.id, "upstream_id": order.upstream_order_id, "platform": order.platform, "service": order.service, "link": order.link, "quantity": order.quantity, "charge": order.charge, "customer_total": order.customer_total, "status": order.status, "remains": order.remains, "started_at": order.started_at, "finished_at": order.finished_at, "payment": ({"status": payment.status, "payment_code": payment.payment_code, "amount": payment.amount, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None} if payment else None), "created_at": order.created_at.isoformat() if order.created_at else None}
 
 
-def payment_is_verified(order_id):
-    payment = PaymentVerification.query.filter_by(
-        order_id=order_id
-    ).first()
-    return bool(payment and payment.status == "Verified")
+def payment_instructions():
+    name = os.environ.get("BANK_ACCOUNT_NAME", "").strip()
+    number = os.environ.get("BANK_ACCOUNT_NUMBER", "").strip()
+    bank = os.environ.get("BANK_NAME", "").strip()
+    if not (name and number and bank):
+        return None
+    return {"bank_name": bank, "account_name": name, "account_number": number, "method": "Bank transfer"}
 
 
-def fulfillment_json(task):
-    return {
-        "id": task.id,
-        "order_id": task.order_id,
-        "mode": task.mode,
-        "status": task.status,
-        "provider": task.provider,
-        "campaign_notes": task.campaign_notes,
-        "evidence_url": task.evidence_url,
-        "created_at": task.created_at.isoformat(),
-        "updated_at": task.updated_at.isoformat()
-    }
+def send_telegram_alert(message):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+    try:
+        from urllib.parse import urlencode
+        data = urlencode({"chat_id": chat_id, "text": message}).encode("utf-8")
+        req = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data, method="POST")
+        with urlopen(req, timeout=8) as response:
+            response.read()
+    except Exception:
+        app.logger.exception("Telegram payment notification failed")
 
 
-# =========================================================
-# WEBSITE AND HEALTH
-# =========================================================
+def submit_paid_order(order):
+    if order.upstream_order_id:
+        return True, None
+    if order.status == "Submission uncertain":
+        return False, {"message": "Provider submission is uncertain. Check the provider panel before retrying to avoid a duplicate."}
+    body = {"service": order.provider_service_id, "link": order.link, "quantity": order.quantity, "request_id": order.request_id}
+    if order.comments:
+        body["comments"] = order.comments
+    order.status = "Submitting to provider"
+    db.session.commit()
+    payload, api_error = api_call("/orders", "POST", body)
+    if api_error:
+        if api_error.get("status") == 400:
+            order.status = "Provider rejected"
+        else:
+            order.status = "Submission uncertain" if not api_error.get("retry_safe") else "Submission failed"
+        db.session.commit()
+        return False, api_error
+    remote = payload.get("order") or {}
+    if remote.get("id") is None:
+        order.status = "Submission uncertain"
+        db.session.commit()
+        return False, {"message": "Provider response did not include an order ID. Check the provider panel before retrying."}
+    order.upstream_order_id = str(remote["id"])
+    order.charge = float(remote.get("charge", 0) or 0)
+    order.quantity = int(remote.get("quantity", order.quantity) or order.quantity)
+    order.status = str(remote.get("status") or "Pending")
+    db.session.commit()
+    return True, None
+
+
+@app.after_request
+def security_headers(response):
+    origin = request.headers.get("Origin")
+    allowed = {x.strip() for x in os.environ.get("CORS_ORIGINS", "https://zenith-boost.onrender.com,https://zenith-boost-api.onrender.com,http://localhost:5000,http://127.0.0.1:5000").split(",") if x.strip()}
+    if origin in allowed:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Max-Age"] = "600"
+        response.headers["Vary"] = "Origin"
+    if response.status_code == 429:
+        response.headers["Retry-After"] = "60"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
 
 @app.route("/")
 def home():
     return send_from_directory(".", "index.html")
 
 
+@app.route("/admin")
+def admin_page():
+    return send_from_directory(".", "admin.html")
+
+
 @app.route("/health")
 def health():
     try:
-        db.session.execute(db.text("SELECT 1"))
-        return jsonify({
-            "status": "online",
-            "project": "ZENITH BOOST",
-            "database": "connected"
-        })
+        db.session.execute(text("SELECT 1"))
+        return jsonify({"status": "online", "project": "ZENITH BOOST", "database": "connected"})
     except Exception:
-        app.logger.exception("Database health check failed")
-        return jsonify({
-            "status": "error",
-            "project": "ZENITH BOOST",
-            "database": "disconnected"
-        }), 503
-@app.route("/api/services", methods=["GET"])
-def get_services():
-    services = Service.query.filter_by(
-        active=True
-    ).order_by(Service.platform, Service.name).all()
+        return jsonify({"status": "error", "project": "ZENITH BOOST", "database": "disconnected"}), 503
 
-    return response(
-        "Services loaded successfully.",
-        services=[
-            {
-                "id": s.id,
-                "service_key": s.service_key,
-                "platform": s.platform,
-                "name": s.name,
-                "category": s.category,
-                "min_quantity": s.min_quantity,
-                "max_quantity": s.max_quantity,
-                "price_per_1000": s.price_per_1000,
-                "fulfillment_type": s.fulfillment_type
-            }
-            for s in services
-        ]
-    )
-
-@app.route("/api/admin/services", methods=["POST"])
-def create_service():
-    admin_error = require_admin()
-    if admin_error is not None:
-        return admin_error
-
-    data = request.get_json(silent=True) or {}
-
-    required = [
-        "service_key", "platform", "name",
-        "category", "fulfillment_type"
-    ]
-
-    if any(not data.get(field) for field in required):
-        return response("Missing required fields.", 400)
-
-    if data["fulfillment_type"] not in ["provider", "campaign"]:
-        return response("Invalid fulfillment type.", 400)
-
-    if Service.query.filter_by(service_key=data["service_key"]).first():
-        return response("Service key already exists.", 409)
-
-    service = Service(
-        service_key=data["service_key"],
-        platform=data["platform"],
-        name=data["name"],
-        category=data["category"],
-        min_quantity=int(data.get("min_quantity", 1)),
-        max_quantity=int(data.get("max_quantity", 100000)),
-        price_per_1000=float(data.get("price_per_1000", 0)),
-        fulfillment_type=data["fulfillment_type"],
-        provider_service_id=data.get("provider_service_id"),
-        active=bool(data.get("active", False))
-    )
-
-    if service.min_quantity < 1 or service.max_quantity < service.min_quantity:
-        return response("Invalid quantity limits.", 400)
-
-    if service.price_per_1000 < 0:
-        return response("Price cannot be negative.", 400)
-
-    db.session.add(service)
-    db.session.commit()
-
-    return response("Service created successfully.", 201, service_id=service.id)
-    
-@app.route("/api/admin/services/<int:service_id>/status", methods=["POST"])
-def update_service_status(service_id):
-    admin_error = require_admin()
-    if admin_error is not None:
-        return admin_error
-
-    data = request.get_json(silent=True) or {}
-
-    if "active" not in data or not isinstance(data["active"], bool):
-        return response("A boolean active value is required.", 400)
-
-    service = db.session.get(Service, service_id)
-
-    if service is None:
-        return response("Service not found.", 404)
-
-    service.active = data["active"]
-    db.session.commit()
-
-    return response(
-        "Service status updated successfully.",
-        active=service.active,
-        service_id=service.id
-    )
-# =========================================================
-# ZERNIO INTEGRATION
-# =========================================================
-
-def zernio_request(path, method="GET", body=None):
-    api_key = os.environ.get("ZERNIO_API_KEY")
-
-    if not api_key:
-        return None, "ZERNIO_API_KEY is not configured."
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "application/json"
-    }
-
-    data = None
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-        data = json.dumps(body).encode("utf-8")
-
-    req = Request(
-        "https://zernio.com/api" + path,
-        data=data,
-        headers=headers,
-        method=method
-    )
-
-    try:
-        with urlopen(req, timeout=25) as result:
-            payload = result.read().decode("utf-8")
-            return json.loads(payload), None
-
-    except HTTPError as exc:
-        app.logger.warning("Zernio HTTP error: %s", exc.code)
-        return None, f"Zernio returned HTTP {exc.code}."
-
-    except (URLError, TimeoutError):
-        return None, "Could not connect to Zernio."
-
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return None, "Zernio returned invalid JSON."
-
-    except Exception:
-        app.logger.exception("Zernio request failed")
-        return None, "Zernio request failed."
-
-
-@app.route("/api/integrations/zernio/verify", methods=["GET"])
-def verify_zernio():
-    user, error = require_login()
-    if error:
-        return error
-
-    payload, api_error = zernio_request("/v1/auth/verify")
-
-    if api_error:
-        return response(api_error, 502)
-
-    if payload.get("valid") is True:
-        return jsonify({
-            "provider": "Zernio",
-            "connected": True,
-            "auth_type": payload.get("authType"),
-            "message": "Zernio API authentication successful."
-        })
-
-    return response("Zernio did not validate the API credentials.", 502)
-
-
-@app.route("/api/integrations/zernio/resources", methods=["GET"])
-def zernio_resources():
-    user, error = require_login()
-    if error:
-        return error
-
-    profiles, profile_error = zernio_request("/v1/profiles")
-
-    if profile_error:
-        return response(profile_error, 502)
-
-    accounts, account_error = zernio_request("/v1/accounts")
-
-    if account_error:
-        return response(account_error, 502)
-
-    profile_list = profiles.get("profiles", [])
-    account_list = accounts.get("accounts", [])
-
-    return jsonify({
-        "provider": "Zernio",
-        "connected": True,
-        "profiles": profile_list,
-        "accounts": account_list,
-        "profile_count": len(profile_list),
-        "account_count": len(account_list)
-    })
-
-
-# =========================================================
-# AUTHENTICATION
-# =========================================================
 
 @app.route("/api/register", methods=["POST"])
 def register():
     data = request.get_json(silent=True) or {}
-
     username = str(data.get("username", "")).strip()
     email = str(data.get("email", "")).strip().lower()
     password = str(data.get("password", ""))
-
     if not 3 <= len(username) <= 40:
-        return response("Username must be 3–40 characters.", 400)
+        return jsonify({"message": "Username must be 3–40 characters."}), 400
     if len(email) > 120 or "@" not in email:
-        return response("Enter a valid email.", 400)
+        return jsonify({"message": "Enter a valid email."}), 400
     if len(password) < 10:
-        return response("Password must contain at least 10 characters.", 400)
-    if User.query.filter_by(username=username).first():
-        return response("Username already exists.", 409)
-    if User.query.filter_by(email=email).first():
-        return response("Email already registered.", 409)
-
-    user = User(
-        username=username,
-        email=email,
-        password=generate_password_hash(password)
-    )
+        return jsonify({"message": "Password must contain at least 10 characters."}), 400
+    if User.query.filter_by(username=username).first() or User.query.filter_by(email=email).first():
+        return jsonify({"message": "Username or email already registered."}), 409
+    user = User(username=username, email=email, password=generate_password_hash(password))
+    owner_email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    user.is_admin = bool(owner_email and email == owner_email)
     db.session.add(user)
     db.session.commit()
-
     session.clear()
     session["user_id"] = user.id
-
-    return response(
-        "Account created successfully.",
-        201,
-        username=user.username
-    )
+    return jsonify({"message": "Account created successfully.", "username": user.username}), 201
 
 
 @app.route("/api/login", methods=["POST"])
 def login():
     data = request.get_json(silent=True) or {}
-    email = str(data.get("email", "")).strip().lower()
-    password = str(data.get("password", ""))
-
-    user = User.query.filter_by(email=email).first()
-    if not user or not check_password_hash(user.password, password):
-        return response("Invalid email or password.", 401)
-
+    user = User.query.filter_by(email=str(data.get("email", "")).strip().lower()).first()
+    if not user or not check_password_hash(user.password, str(data.get("password", ""))):
+        return jsonify({"message": "Invalid email or password."}), 401
     session.clear()
     session["user_id"] = user.id
-    return response("Login successful.", username=user.username)
+    return jsonify({"message": "Login successful.", "username": user.username})
 
 
 @app.route("/api/logout", methods=["POST"])
 def logout():
     session.clear()
-    return response("Logged out successfully.")
+    return jsonify({"message": "Logged out successfully."})
 
 
 @app.route("/api/me")
 def me():
-    user, error = require_login()
+    user, error = auth_required()
     if error:
         return error
-
-    return jsonify({
-        "id": user.id,
-        "username": user.username,
-        "email": user.email,
-        "created_at": user.created_at.isoformat()
-    })
+    return jsonify({"id": user.id, "username": user.username, "email": user.email, "is_admin": user.is_admin, "created_at": user.created_at.isoformat()})
 
 
-# =========================================================
-# CUSTOMER ORDERS
-# =========================================================
+@app.route("/api/services")
+def services():
+    items, error = refresh_catalog()
+    if error:
+        return jsonify({"message": error["message"], "services": []}), error["status"]
+    return jsonify({"services": items, "updated_at": utcnow().isoformat()})
+
+
+@app.route("/api/wallet")
+@app.route("/api/balance")
+def wallet():
+    user, error = auth_required()
+    if error:
+        return error
+    payload, api_error = api_call("/balance")
+    if api_error:
+        return jsonify({"message": api_error["message"]}), api_error["status"]
+    return jsonify({"currency": payload.get("currency", "NGN"), "balance": payload.get("balance", 0), "funding_model": "owner_funded"})
+
+
+@app.route("/api/payment-info")
+def payment_info():
+    details = payment_instructions()
+    if not details:
+        return jsonify({"enabled": False, "message": "Bank transfer details are being configured. Please try again later."})
+    return jsonify({"enabled": True, **details})
 
 
 @app.route("/api/orders", methods=["POST"])
 def create_order():
-    user, error = require_login()
+    user, error = auth_required()
     if error:
         return error
-
+    if not payment_instructions():
+        return jsonify({"message": "Bank transfer payments are not configured yet. Please try again later."}), 503
     data = request.get_json(silent=True) or {}
-
-    platform = str(data.get("platform", "")).strip().lower()
-    service_input = str(data.get("service", "")).strip()
-    link = str(data.get("link", "")).strip()
-
     try:
         quantity = int(data.get("quantity"))
     except (TypeError, ValueError):
-        return response("Invalid quantity.", 400)
-
-    if not platform or not service_input:
-        return response("Platform and service are required.", 400)
-
-    selected_service = Service.query.filter(
-        Service.platform == platform,
-        Service.active.is_(True),
-        db.or_(
-            db.func.lower(Service.name) == service_input.lower(),
-            db.func.lower(Service.service_key) == service_input.lower()
-        )
-    ).first()
-
-    if selected_service is None:
-        return response("Service is unavailable for this platform.", 400)
-
-    if not (
-        selected_service.min_quantity
-        <= quantity
-        <= selected_service.max_quantity
-    ):
-        return response(
-            f"Quantity must be between "
-            f"{selected_service.min_quantity} and "
-            f"{selected_service.max_quantity}.",
-            400
-        )
-
-    allowed_domains = ALLOWED_DOMAINS.get(platform)
-
-    if platform == "whatsapp":
-        allowed_domains = [
-            "whatsapp.com",
-            "www.whatsapp.com"
-        ]
-
-    if not allowed_domains:
-        return response("Unsupported platform.", 400)
-
-    if len(link) > 500:
-        return response("Link is too long.", 400)
-
+        return jsonify({"message": "Quantity must be a whole number of at least 1."}), 400
+    if quantity < 1 or str(data.get("quantity")).strip() != str(quantity):
+        return jsonify({"message": "Quantity must be a whole number of at least 1."}), 400
+    service_id = str(data.get("service", data.get("service_id", ""))).strip()
+    link = str(data.get("link", "")).strip()
+    if not service_id or not link or len(link) > 1000:
+        return jsonify({"message": "Choose a service and enter a valid link."}), 400
     parsed = urlparse(link)
-
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.hostname.lower() not in allowed_domains
-        or parsed.username
-        or parsed.password
-    ):
-        return response("Enter a valid public platform URL.", 400)
-
-    order = Order(
-        user_id=user.id,
-        platform=platform,
-        service=selected_service.name,
-        link=link,
-        quantity=quantity,
-        status="Pending"
-    )
-
+    if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password:
+        return jsonify({"message": "Enter a valid public URL."}), 400
+    request_id = str(data.get("request_id") or uuid.uuid4())
+    try:
+        request_id = str(uuid.UUID(request_id))
+    except ValueError:
+        return jsonify({"message": "Invalid request identifier."}), 400
+    existing = Order.query.filter_by(request_id=request_id).first()
+    if existing:
+        if existing.user_id != user.id:
+            return jsonify({"message": "This request identifier is already in use."}), 409
+        payment = PaymentVerification.query.filter_by(order_id=existing.id).first()
+        return jsonify({"message": "This order already exists.", "order_id": existing.id, "status": existing.status, "customer_total": existing.customer_total, "payment": order_json(existing)["payment"], "payment_instructions": payment_instructions(), "duplicate": True}), 200
+    catalog, catalog_error = refresh_catalog()
+    if catalog_error:
+        return jsonify({"message": catalog_error["message"]}), catalog_error["status"]
+    selected = next((item for item in catalog if str(item["id"]) == service_id), None)
+    if not selected:
+        return jsonify({"message": "That service is no longer available. Refresh the catalogue."}), 400
+    if quantity < int(selected.get("min") or 1) or quantity > int(selected.get("max") or 100000000):
+        return jsonify({"message": f"Quantity must be between {selected.get('min')} and {selected.get('max')}."}), 400
+    comments = str(data.get("comments") or "").strip()
+    total = round(float(selected["price_per_1000"]) * quantity / 1000, 2)
+    if total <= 0:
+        return jsonify({"message": "This service has an invalid price. Please contact support."}), 400
+    order = Order(user_id=user.id, platform=selected["platform"], service=selected["name"], link=link, quantity=quantity, comments=comments, status="Awaiting Payment", request_id=request_id, customer_total=total, provider_service_id=str(selected["id"]))
     db.session.add(order)
+    db.session.flush()
+    payment_code = "ZB-" + uuid.uuid4().hex[:10].upper()
+    payment = PaymentVerification(order_id=order.id, status="Pending", payment_code=payment_code, amount=total)
+    db.session.add(payment)
     db.session.commit()
+    return jsonify({"message": "Order created. Complete the transfer and submit your payment reference.", "order_id": order.id, "status": order.status, "customer_total": total, "payment": order_json(order)["payment"], "payment_instructions": payment_instructions()}), 201
 
-    return response(
-        "Order received and awaiting payment review.",
-        201,
-        order_id=order.id,
-        status=order.status
-    )
+
+@app.route("/api/orders/<int:order_id>/payment", methods=["POST"])
+def submit_payment(order_id):
+    user, error = auth_required()
+    if error:
+        return error
+    order = Order.query.filter_by(id=order_id, user_id=user.id).first()
+    if not order:
+        return jsonify({"message": "Order not found."}), 404
+    payment = PaymentVerification.query.filter_by(order_id=order.id).first()
+    if not payment:
+        return jsonify({"message": "Payment record not found."}), 404
+    if payment.status == "Verified":
+        return jsonify({"message": "Payment has already been verified.", "status": payment.status}), 409
+    if payment.status == "Rejected":
+        return jsonify({"message": "This payment was rejected. Contact support before paying again."}), 409
+    data = request.get_json(silent=True) or {}
+    reference = str(data.get("payment_reference") or "").strip()
+    sender = str(data.get("sender_name") or "").strip()
+    note = str(data.get("payment_note") or "").strip()
+    if not 3 <= len(reference) <= 150 or not 2 <= len(sender) <= 120 or len(note) > 500:
+        return jsonify({"message": "Enter a valid transfer reference and sender name."}), 400
+    payment.payment_reference = reference
+    payment.sender_name = sender
+    payment.payment_note = note
+    payment.status = "Submitted"
+    payment.submitted_at = utcnow()
+    order.status = "Awaiting Payment Verification"
+    db.session.commit()
+    customer = db.session.get(User, order.user_id)
+    send_telegram_alert(f"ZENITH BOOST payment submitted\nOrder: #{order.id}\nCustomer: {customer.email if customer else order.user_id}\nAmount: NGN {payment.amount:.2f}\nPayment code: {payment.payment_code}\nSender: {sender}\nReference: {reference}")
+    return jsonify({"message": "Payment details submitted. Your order will be processed after the transfer is verified.", "status": payment.status})
 
 
 @app.route("/api/orders", methods=["GET"])
 def my_orders():
-    user, error = require_login()
+    user, error = auth_required()
     if error:
         return error
-
-    orders = Order.query.filter_by(
-        user_id=user.id
-    ).order_by(Order.created_at.desc()).all()
-
-    results = []
-    for order in orders:
-        payment = PaymentVerification.query.filter_by(
-            order_id=order.id
-        ).first()
-        task = Fulfillment.query.filter_by(
-            order_id=order.id
-        ).first()
-
-        results.append({
-            "id": order.id,
-            "platform": order.platform,
-            "service": order.service,
-            "link": order.link,
-            "quantity": order.quantity,
-            "status": order.status,
-            "payment_status": payment.status if payment else "Unverified",
-            "fulfillment": fulfillment_json(task) if task else None,
-            "created_at": order.created_at.isoformat()
-        })
-
-    return jsonify(results)
+    rows = Order.query.filter_by(user_id=user.id).order_by(Order.created_at.desc()).limit(200).all()
+    return jsonify({"orders": [order_json(o) for o in rows]})
 
 
-# =========================================================
-# ADMIN: PAYMENT CONFIRMATION
-# =========================================================
-
-@app.route(
-    "/api/engine/verify-payment/<int:order_id>",
-    methods=["POST"]
-)
-def verify_payment(order_id):
-    error = require_admin()
+@app.route("/api/orders/<int:order_id>", methods=["GET"])
+def order_detail(order_id):
+    user, error = auth_required()
     if error:
         return error
-
-    order = db.session.get(Order, order_id)
+    order = Order.query.filter_by(id=order_id, user_id=user.id).first()
     if not order:
-        return response("Order not found.", 404)
+        return jsonify({"message": "Order not found."}), 404
+    if order.upstream_order_id:
+        payload, api_error = api_call("/orders/" + order.upstream_order_id)
+        if api_error:
+            return jsonify({"message": api_error["message"], "order": order_json(order)}), api_error["status"]
+        remote = payload.get("order") or {}
+        order.status = str(remote.get("status") or order.status)
+        order.remains = remote.get("remains")
+        order.charge = float(remote.get("charge", order.charge or 0) or 0)
+        order.quantity = int(remote.get("quantity", order.quantity) or order.quantity)
+        order.started_at = remote.get("started_at")
+        order.finished_at = remote.get("finished_at")
+        db.session.commit()
+    return jsonify({"order": order_json(order)})
 
-    data = request.get_json(silent=True) or {}
-    reference = str(data.get("payment_reference", "")).strip()
-    note = str(data.get("admin_note", "")).strip()
 
-    if not reference:
-        return response("Payment reference is required.", 400)
-    if len(reference) > 150:
-        return response("Payment reference is too long.", 400)
+@app.route("/api/admin/payments")
+def admin_payments():
+    admin, error = admin_required()
+    if error:
+        return error
+    rows = PaymentVerification.query.order_by(PaymentVerification.created_at.desc()).limit(500).all()
+    result = []
+    for payment in rows:
+        order = db.session.get(Order, payment.order_id)
+        customer = db.session.get(User, order.user_id) if order else None
+        if order:
+            result.append({"id": payment.id, "order_id": order.id, "customer": customer.email if customer else "", "username": customer.username if customer else "", "service": order.service, "quantity": order.quantity, "amount": payment.amount, "payment_code": payment.payment_code, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "payment_note": payment.payment_note, "status": payment.status, "order_status": order.status, "created_at": payment.created_at.isoformat() if payment.created_at else None, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None})
+    return jsonify({"payments": result})
 
-    payment = PaymentVerification.query.filter_by(
-        order_id=order_id
-    ).first()
 
+@app.route("/api/admin/payments/<int:payment_id>/confirm", methods=["POST"])
+def admin_confirm_payment(payment_id):
+    admin, error = admin_required()
+    if error:
+        return error
+    payment = db.session.get(PaymentVerification, payment_id)
     if not payment:
-        payment = PaymentVerification(order_id=order_id)
-        db.session.add(payment)
-
+        return jsonify({"message": "Payment not found."}), 404
+    order = db.session.get(Order, payment.order_id)
+    if payment.status == "Verified":
+        if order.upstream_order_id:
+            return jsonify({"message": "Payment is already verified and the provider order exists.", "order_id": order.id, "status": order.status})
+        return jsonify({"message": "Payment is already verified. Use the retry action only after checking the provider panel.", "order_id": order.id, "status": order.status}), 409
+    if payment.status != "Submitted":
+        return jsonify({"message": "Only submitted payments can be confirmed."}), 409
+    data = request.get_json(silent=True) or {}
     payment.status = "Verified"
-    payment.payment_reference = reference
-    payment.admin_note = note
-    payment.verified_at = datetime.now(timezone.utc)
-
-    order.status = "Paid - Awaiting Fulfillment"
-
-    log_action(
-        order_id,
-        "Payment manually confirmed",
-        "Reference: " + reference
-    )
-
+    payment.admin_note = str(data.get("admin_note") or "")[:1000]
+    payment.verified_at = utcnow()
+    order.status = "Payment Verified - Submitting"
     db.session.commit()
-    return response(
-        "Payment marked as verified. Ensure the transaction was checked externally.",
-        order_id=order_id,
-        payment_status=payment.status
-    )
+    ok, api_error = submit_paid_order(order)
+    if not ok:
+        return jsonify({"message": "Payment verified, but provider submission needs attention: " + api_error["message"], "payment_status": payment.status, "order_status": order.status, "order_id": order.id}), 502
+    return jsonify({"message": "Payment verified and order submitted to the provider.", "payment_status": payment.status, "order_status": order.status, "order_id": order.id})
 
 
-# =========================================================
-# ADMIN: FULFILLMENT ROUTER
-# =========================================================
-
-@app.route(
-    "/api/engine/route/<int:order_id>",
-    methods=["POST"]
-)
-def route_fulfillment(order_id):
-    error = require_admin()
+@app.route("/api/admin/payments/<int:payment_id>/reject", methods=["POST"])
+def admin_reject_payment(payment_id):
+    admin, error = admin_required()
     if error:
         return error
-
-    order = db.session.get(Order, order_id)
-    if not order:
-        return response("Order not found.", 404)
-
-    if not payment_is_verified(order_id):
-        return response("Payment must be verified before fulfillment.", 403)
-
-    if Fulfillment.query.filter_by(order_id=order_id).first():
-        return response("This order already has a fulfillment task.", 409)
-
+    payment = db.session.get(PaymentVerification, payment_id)
+    if not payment:
+        return jsonify({"message": "Payment not found."}), 404
+    if payment.status == "Verified":
+        return jsonify({"message": "A verified payment cannot be rejected."}), 409
     data = request.get_json(silent=True) or {}
-    mode = str(data.get("mode", "")).lower()
-    notes = str(data.get("campaign_notes", "")).strip()
-
-    if mode not in ["campaign", "provider"]:
-        return response("Mode must be campaign or provider.", 400)
-
-    if mode == "provider":
-        return response(
-            "No compatible fulfillment provider is configured. "
-            "Zernio credential verification alone does not provide fixed-quantity likes or followers.",
-            501
-        )
-
-    task = Fulfillment(
-        order_id=order_id,
-        mode="campaign",
-        status="Queued",
-        campaign_notes=notes
-    )
-    order.status = "Queued for Campaign"
-    db.session.add(task)
-
-    log_action(
-        order_id,
-        "Campaign fulfillment queued",
-        notes or "No campaign notes supplied."
-    )
-
-    db.session.commit()
-    return response(
-        "Campaign task queued.",
-        201,
-        task=fulfillment_json(task)
-    )
-
-
-# =========================================================
-# ADMIN: FULFILLMENT QUEUE
-# =========================================================
-
-@app.route("/api/engine/queue", methods=["GET"])
-def fulfillment_queue():
-    error = require_admin()
-    if error:
-        return error
-
-    tasks = Fulfillment.query.order_by(
-        Fulfillment.created_at.desc()
-    ).all()
-
-    results = []
-    for task in tasks:
-        order = db.session.get(Order, task.order_id)
-        results.append({
-            **fulfillment_json(task),
-            "order": {
-                "platform": order.platform,
-                "service": order.service,
-                "link": order.link,
-                "quantity": order.quantity
-            } if order else None
-        })
-
-    return jsonify(results)
-
-
-# =========================================================
-# ADMIN: UPDATE FULFILLMENT
-# =========================================================
-
-@app.route(
-    "/api/engine/update/<int:task_id>",
-    methods=["POST"]
-)
-def update_fulfillment(task_id):
-    error = require_admin()
-    if error:
-        return error
-
-    task = db.session.get(Fulfillment, task_id)
-    if not task:
-        return response("Fulfillment task not found.", 404)
-
-    data = request.get_json(silent=True) or {}
-    new_status = str(data.get("status", "")).strip().title()
-    notes = str(data.get("campaign_notes", "")).strip()
-    evidence_url = str(data.get("evidence_url", "")).strip()
-
-    allowed_statuses = [
-        "Queued", "Processing", "Completed",
-        "Partial", "Failed", "Cancelled"
-    ]
-
-    if new_status not in allowed_statuses:
-        return response("Invalid fulfillment status.", 400)
-    if new_status == "Completed" and not notes:
-        return response(
-            "Completion notes are required before marking completed.",
-            400
-        )
-
-    if evidence_url:
-        parsed = urlparse(evidence_url)
-        if parsed.scheme != "https" or not parsed.hostname:
-            return response("Evidence URL must be a valid HTTPS URL.", 400)
-
-    task.status = new_status
-    if notes:
-        task.campaign_notes = notes
-    if evidence_url:
-        task.evidence_url = evidence_url
-
-    order = db.session.get(Order, task.order_id)
+    payment.status = "Rejected"
+    payment.admin_note = str(data.get("admin_note") or "Payment could not be verified.")[:1000]
+    order = db.session.get(Order, payment.order_id)
     if order:
-        order.status = new_status
-
-    log_action(
-        task.order_id,
-        "Fulfillment status changed",
-        "Status: " + new_status + ". " + notes
-    )
-
+        order.status = "Payment Rejected"
     db.session.commit()
-    return response(
-        "Fulfillment task updated.",
-        task=fulfillment_json(task)
-    )
+    return jsonify({"message": "Payment rejected. The customer will see the updated status."})
 
 
-# =========================================================
-# ADMIN: ORDER AUDIT LOGS
-# =========================================================
-
-@app.route(
-    "/api/engine/logs/<int:order_id>",
-    methods=["GET"]
-)
-def fulfillment_logs(order_id):
-    error = require_admin()
+@app.route("/api/admin/orders/<int:order_id>/retry-provider", methods=["POST"])
+def admin_retry_provider(order_id):
+    admin, error = admin_required()
     if error:
         return error
-
     order = db.session.get(Order, order_id)
-    if not order:
-        return response("Order not found.", 404)
-
-    logs = FulfillmentLog.query.filter_by(
-        order_id=order_id
-    ).order_by(FulfillmentLog.created_at.desc()).all()
-
-    return jsonify([
-        {
-            "id": log.id,
-            "order_id": log.order_id,
-            "action": log.action,
-            "details": log.details,
-            "created_at": log.created_at.isoformat()
-        }
-        for log in logs
-    ])
+    payment = PaymentVerification.query.filter_by(order_id=order_id).first()
+    if not order or not payment:
+        return jsonify({"message": "Order or payment not found."}), 404
+    if payment.status != "Verified":
+        return jsonify({"message": "Payment must be verified before provider submission."}), 409
+    if order.upstream_order_id:
+        return jsonify({"message": "Provider order already exists.", "provider_order_id": order.upstream_order_id}), 409
+    if order.status == "Submission uncertain":
+        return jsonify({"message": "Check the Lytax dashboard first. The previous request may have succeeded; do not retry until confirmed absent."}), 409
+    ok, api_error = submit_paid_order(order)
+    if not ok:
+        return jsonify({"message": api_error["message"], "status": order.status}), 502
+    return jsonify({"message": "Provider order submitted.", "provider_order_id": order.upstream_order_id, "status": order.status})
 
 
-# =========================================================
-# START SERVER
-# =========================================================
-from paystack_wallet import register_paystack_wallet
+@app.route("/api/admin/overview")
+def admin_overview():
+    admin, error = admin_required()
+    if error:
+        return error
+    return jsonify({"customers": User.query.count(), "orders": Order.query.count(), "pending_payments": PaymentVerification.query.filter_by(status="Submitted").count(), "markup_percent": markup_percent()})
 
-register_paystack_wallet(app, db, User, current_user)
-if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000))
-    )
-@app.route("/api/admin/services/price", methods=["POST"])
-def update_service_price():
-    admin_error = require_admin()
-    if admin_error is not None:
-        return admin_error
 
+@app.route("/api/admin/markup", methods=["GET", "POST"])
+def admin_markup():
+    admin, error = admin_required()
+    if error:
+        return error
+    if request.method == "GET":
+        return jsonify({"markup_percent": markup_percent()})
     data = request.get_json(silent=True) or {}
-
-    service_key = str(data.get("service_key", "")).strip()
-    price = data.get("price_per_1000")
-
-    if service_key != "tiktok-likes":
-        return response("Invalid service key.", 400)
-
     try:
-        price = float(price)
+        value = float(data.get("markup_percent"))
     except (TypeError, ValueError):
-        return response("Invalid price.", 400)
-
-    if price < 0:
-        return response("Price cannot be negative.", 400)
-
-    service = Service.query.filter_by(
-        service_key="tiktok-likes"
-    ).first()
-
-    if service is None:
-        return response("Service not found.", 404)
-
-    service.price_per_1000 = price
+        return jsonify({"message": "Enter a valid markup percentage."}), 400
+    if not 0 <= value <= 500:
+        return jsonify({"message": "Markup must be between 0 and 500 percent."}), 400
+    row = db.session.get(Setting, "markup_percent")
+    if row is None:
+        row = Setting(key="markup_percent", value=str(value))
+        db.session.add(row)
+    else:
+        row.value = str(value)
     db.session.commit()
+    _catalog_cache["expires"] = 0
+    return jsonify({"message": "Markup updated.", "markup_percent": value})
 
-    return response(
-        "TikTok Likes price updated successfully.",
-        200,
-        service_key=service.service_key,
-        price_per_1000=service.price_per_1000
-    )
+
+@app.route("/api/admin/customers")
+def admin_customers():
+    admin, error = admin_required()
+    if error:
+        return error
+    q = request.args.get("q", "").strip()
+    query = User.query
+    if q:
+        term = f"%{q}%"
+        query = query.filter(db.or_(User.username.ilike(term), User.email.ilike(term)))
+    users = query.order_by(User.created_at.desc()).limit(500).all()
+    return jsonify({"customers": [{"id": u.id, "username": u.username, "email": u.email, "is_admin": u.is_admin, "created_at": u.created_at.isoformat()} for u in users]})
+
+
+@app.route("/api/admin/orders")
+def admin_orders():
+    admin, error = admin_required()
+    if error:
+        return error
+    q = request.args.get("q", "").strip()
+    query = Order.query
+    if q:
+        term = f"%{q}%"
+        query = query.join(User).filter(db.or_(Order.service.ilike(term), Order.status.ilike(term), Order.upstream_order_id.ilike(term), User.email.ilike(term)))
+    rows = query.order_by(Order.created_at.desc()).limit(1000).all()
+    return jsonify({"orders": [{**order_json(o), "customer": db.session.get(User, o.user_id).email} for o in rows]})
+
+
+@app.route("/api/admin/orders.csv")
+def admin_orders_csv():
+    admin, error = admin_required()
+    if error:
+        return error
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Local order", "Provider order", "Customer", "Platform", "Service", "Link", "Quantity", "Customer total NGN", "Provider charge NGN", "Status", "Created"])
+    for o in Order.query.order_by(Order.created_at.desc()).all():
+        user = db.session.get(User, o.user_id)
+        writer.writerow([o.id, o.upstream_order_id, user.email if user else "", o.platform, o.service, o.link, o.quantity, o.customer_total, o.charge, o.status, o.created_at.isoformat() if o.created_at else ""])
+    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=zenith-boost-orders.csv"})
+
+
+@app.route("/api/admin/services/refresh", methods=["POST"])
+def admin_refresh_services():
+    admin, error = admin_required()
+    if error:
+        return error
+    items, api_error = refresh_catalog(force=True)
+    if api_error:
+        return jsonify({"message": api_error["message"]}), api_error["status"]
+    return jsonify({"message": "Service catalogue refreshed.", "count": len(items)})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
