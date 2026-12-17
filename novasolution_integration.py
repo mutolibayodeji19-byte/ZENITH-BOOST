@@ -48,17 +48,7 @@ def get_usd_ngn_rate(Setting):
 
 
 def register_novasolution_routes(app, admin_required, db, Setting):
-    @app.route("/api/admin/novasolution/test", methods=["GET"])
-    def novasolution_sandbox_test():
-        admin, auth_error = admin_required()
-        if auth_error:
-            return auth_error
-        key = os.environ.get("MONEYCODES_KEY", "").strip()
-        if not key:
-            return jsonify({"connected": False, "message": "MONEYCODES_KEY is not configured in Render."}), 503
-        if not key.startswith("sk_test_"):
-            return jsonify({"connected": False, "message": "Safety check stopped the test: sandbox keys beginning with sk_test_ only are accepted."}), 409
-        
+    
     @app.route("/api/admin/novasolution/test", methods=["GET"])
     def novasolution_sandbox_test():
         admin, auth_error = admin_required()
