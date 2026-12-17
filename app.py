@@ -373,28 +373,7 @@ def refresh_catalog(force=False):
         else:
             errors.append(lytax_error)
 
-        nova_rows, nova_error = fetch_nova_catalog()
-        if nova_rows:
-            for item in nova_rows:
-                key = item["id"]
-                row = Service.query.filter_by(service_key=key).first()
-                if row is None:
-                    row = Service(service_key=key, platform=item["platform"], name=item["name"], category=item["category"], min_quantity=item["min"], max_quantity=item["max"], price_per_1000=item["base_price_per_1000"], provider_service_id=item["provider_id"], refill=item["refill"], currency="NGN", active=True)
-                    db.session.add(row)
-                else:
-                    row.platform = item["platform"]
-                    row.name = item["name"]
-                    row.category = item["category"]
-                    row.min_quantity = item["min"]
-                    row.max_quantity = item["max"]
-                    row.price_per_1000 = item["base_price_per_1000"]
-                    row.provider_service_id = item["provider_id"]
-                    row.refill = item["refill"]
-                    row.currency = "NGN"
-                    row.active = True
-                combined.append(item)
-        if nova_error:
-            errors.append(nova_error)
+        # NovaSolution Virtual Numbers is a separate catalogue and is never mixed into Lytax SMM services.
 
         if combined:
             db.session.commit()
@@ -1016,12 +995,9 @@ def admin_refresh_services():
     items, api_error = refresh_catalog(force=True)
     if api_error:
         return jsonify({"message": api_error["message"]}), api_error["status"]
-    nova_count = sum(1 for item in items if item.get("provider") == "novasolution")
-    lytax_count = len(items) - nova_count
     return jsonify({
-        "message": "Combined provider catalogue refreshed. Lytax uses 50% markup; NovaSolution uses 100% markup.",
-        "count": len(items), "lytax_count": lytax_count, "novasolution_count": nova_count,
-        "lytax_multiplier": PRICE_MULTIPLIER, "novasolution_multiplier": NOVA_PRICE_MULTIPLIER
+        "message": "Lytax social-boosting catalogue refreshed. NovaSolution Virtual Numbers is managed separately.",
+        "count": len(items), "lytax_multiplier": PRICE_MULTIPLIER
     })
 
 
@@ -1035,7 +1011,7 @@ def admin_novasolution_status():
     return jsonify({
         "configured": bool(key), "mode": mode, "live_ready": nova_mode_live(),
         "markup_percent": 100, "multiplier": NOVA_PRICE_MULTIPLIER,
-        "message": "NovaSolution live catalogue and orders enabled." if nova_mode_live() else "Set MONEYCODES_MODE=live and an sk_live_ key in Render."
+        "message": "NovaSolution Virtual Numbers catalogue connection is ready." if nova_mode_live() else "Set MONEYCODES_MODE=live and configure your NovaSolution live key in Render."
     })
 
 
@@ -1088,6 +1064,132 @@ def setup_telegram_webhook():
     except Exception as exc:
         app.logger.exception("Admin requested Telegram webhook setup")
         return jsonify({"message": "Telegram webhook setup failed: " + str(exc)}), 502
+
+
+# ---------------- NovaSolution Virtual Numbers (separate from Lytax SMM) ----------------
+NOVA_NUMBERS_MARKUP = 2.0
+_nova_numbers_cache = {}
+_nova_numbers_lock = threading.Lock()
+
+
+def fetch_nova_numbers_catalog(scope="global", country=None, force=False):
+    """Fetch one of NovaSolution's documented number catalogue variants."""
+    if not nova_mode_live():
+        return None, {"status": 503, "message": "NovaSolution Virtual Numbers is not configured for live mode. Check MONEYCODES_MODE=live and the live key in Render."}
+    scope = (scope or "global").strip().lower()
+    country = (country or "").strip().lower()
+    if not scope or len(scope) > 60 or not all(ch.isalnum() or ch in "-_" for ch in scope):
+        return None, {"status": 400, "message": "Invalid catalogue scope."}
+    if country and (len(country) > 60 or not all(ch.isalnum() or ch in "- " for ch in country)):
+        return None, {"status": 400, "message": "Invalid country value."}
+    cache_key = f"{scope}|{country}"
+    now = time.monotonic()
+    with _nova_numbers_lock:
+        cached = _nova_numbers_cache.get(cache_key)
+        if not force and cached and now < cached[0]:
+            return cached[1], None
+    path = "/catalog/numbers?scope=" + quote(scope, safe="")
+    if country:
+        path += "&country=" + quote(country, safe="")
+    payload, error = nova_api_call(path)
+    if error:
+        return None, error
+    if not isinstance(payload, dict):
+        return None, {"status": 502, "message": "NovaSolution returned an invalid numbers catalogue."}
+    raw_services = payload.get("services") if isinstance(payload.get("services"), list) else []
+    services = []
+    for item in raw_services:
+        if not isinstance(item, dict):
+            continue
+        try:
+            provider_minor = float(item.get("price_minor", 0))
+            if provider_minor < 0:
+                continue
+            provider_price = provider_minor / 100.0  # Nova price_minor is NGN kobo.
+            services.append({
+                "id": item.get("id"),
+                "name": str(item.get("name") or "Virtual number service")[:160],
+                "country": str(item.get("country") or "")[:8],
+                "stock": item.get("stock"),
+                "price_minor": provider_minor,
+                "provider_price_ngn": round(provider_price, 2),
+                "customer_price_ngn": round(provider_price * NOVA_NUMBERS_MARKUP, 2),
+                "server": str(item.get("server") or "")[:100],
+                "server_id": item.get("server_id"),
+                "health": str(item.get("health") or "unknown")[:40],
+                "rank_price_minor": item.get("rank_price_minor"),
+            })
+        except (TypeError, ValueError):
+            continue
+    result = {
+        "scope": scope,
+        "country_filter": country or None,
+        "servers": payload.get("servers") if isinstance(payload.get("servers"), list) else [],
+        "countries": payload.get("countries") if isinstance(payload.get("countries"), list) else [],
+        "services": services,
+        "services_total": int(payload.get("services_total") or len(services)),
+        "select_country": bool(payload.get("select_country", False)),
+        "hint": str(payload.get("hint") or ""),
+        "markup_percent": 100,
+        "updated_at": utcnow().isoformat(),
+    }
+    with _nova_numbers_lock:
+        _nova_numbers_cache[cache_key] = (now + 120, result)
+    return result, None
+
+
+def _virtual_numbers_catalog_response(admin_only=False):
+    if admin_only:
+        _, auth_error = admin_required()
+    else:
+        _, auth_error = auth_required()
+    if auth_error:
+        return auth_error
+    scope = request.args.get("scope", "global")
+    country = request.args.get("country", "")
+    force = request.args.get("refresh", "").lower() in ("1", "true", "yes")
+    payload, error = fetch_nova_numbers_catalog(scope, country, force=force)
+    if error:
+        return jsonify({"message": error["message"], "provider_status": error.get("status")}), error.get("status", 502)
+    return jsonify(payload)
+
+
+@app.route("/api/virtual-numbers/catalog")
+def virtual_numbers_catalog():
+    return _virtual_numbers_catalog_response(False)
+
+
+@app.route("/api/admin/virtual-numbers/catalog")
+def admin_virtual_numbers_catalog():
+    return _virtual_numbers_catalog_response(True)
+
+
+@app.route("/api/admin/virtual-numbers/status")
+def admin_virtual_numbers_status():
+    admin, error = admin_required()
+    if error:
+        return error
+    key = os.environ.get("MONEYCODES_KEY", "").strip()
+    mode = os.environ.get("MONEYCODES_MODE", "sandbox").strip().lower()
+    return jsonify({
+        "configured": bool(key), "mode": mode, "live_ready": nova_mode_live(),
+        "markup_percent": 100, "multiplier": NOVA_NUMBERS_MARKUP,
+        "module": "NovaSolution Virtual Numbers",
+        "message": "Virtual-number catalogue connection is ready." if nova_mode_live() else "Set MONEYCODES_MODE=live and configure your NovaSolution live key in Render."
+    })
+
+
+@app.route("/api/admin/virtual-numbers/refresh", methods=["POST"])
+def admin_refresh_virtual_numbers():
+    admin, error = admin_required()
+    if error:
+        return error
+    scope = request.args.get("scope", "global")
+    country = request.args.get("country", "")
+    payload, api_error = fetch_nova_numbers_catalog(scope, country, force=True)
+    if api_error:
+        return jsonify({"message": api_error["message"]}), api_error.get("status", 502)
+    return jsonify({"message": "NovaSolution Virtual Numbers catalogue refreshed.", "services_total": payload["services_total"], "services_loaded": len(payload["services"])})
 
 
 register_telegram_webhook()
