@@ -58,15 +58,46 @@ def register_novasolution_routes(app, admin_required, db, Setting):
             return jsonify({"connected": False, "message": "MONEYCODES_KEY is not configured in Render."}), 503
         if not key.startswith("sk_test_"):
             return jsonify({"connected": False, "message": "Safety check stopped the test: sandbox keys beginning with sk_test_ only are accepted."}), 409
-        services, services_error = nova_get("/services")
-        if services_error:
-            message, status = services_error
-            return jsonify({"connected": False, "stage": "services", "message": message}), status
-        balance, balance_error = nova_get("/balance")
-        if balance_error:
-            message, status = balance_error
-            return jsonify({"connected": True, "services_check": "passed", "balance_check": "failed", "services": services, "message": "Services check passed; balance check failed: " + message}), status
-        return jsonify({"connected": True, "mode": "sandbox", "services_check": "passed", "balance_check": "passed", "services": services, "balance": balance, "message": "NovaSolution sandbox connection successful. No orders were created."})
+        
+    @app.route("/api/admin/novasolution/test", methods=["GET"])
+    def novasolution_sandbox_test():
+        admin, auth_error = admin_required()
+        if auth_error:
+            return auth_error
+
+        key = os.environ.get("MONEYCODES_KEY", "").strip()
+        mode = os.environ.get("MONEYCODES_MODE", "sandbox").strip().lower()
+
+        if not key:
+            return jsonify({
+                "connected": False,
+                "message": "MONEYCODES_KEY is missing from Render."
+            }), 503
+
+        if not key.startswith("sk_test_") or mode != "sandbox":
+            return jsonify({
+                "connected": False,
+                "message": "Sandbox testing requires an sk_test_ key and MONEYCODES_MODE=sandbox."
+            }), 409
+
+        catalog, catalog_error = nova_get(
+            "/catalog/smm?page=1&per_page=80"
+        )
+
+        if catalog_error:
+            message, status = catalog_error
+            return jsonify({
+                "connected": False,
+                "stage": "catalog",
+                "message": message
+            }), status
+
+        return jsonify({
+            "connected": True,
+            "mode": "sandbox",
+            "catalog": catalog,
+            "message": "NovaSolution SMM catalogue test successful. No orders were created."
+        })
 
     @app.route("/api/admin/novasolution/pricing", methods=["GET", "POST"])
     def novasolution_pricing():
