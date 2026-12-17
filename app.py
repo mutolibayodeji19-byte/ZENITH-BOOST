@@ -2,6 +2,7 @@ import csv
 import io
 import json
 import os
+import secrets
 import threading
 import time
 import uuid
@@ -111,6 +112,15 @@ class PaymentVerification(db.Model):
     submitted_at = db.Column(db.DateTime(timezone=True))
     verified_at = db.Column(db.DateTime(timezone=True))
     created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+
+class Announcement(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(160), nullable=False)
+    body = db.Column(db.Text, nullable=False)
+    active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    updated_at = db.Column(db.DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class Fulfillment(db.Model):
@@ -297,7 +307,7 @@ def admin_required():
 
 def order_json(order):
     payment = PaymentVerification.query.filter_by(order_id=order.id).first()
-    return {"id": order.id, "upstream_id": order.upstream_order_id, "platform": order.platform, "service": order.service, "link": order.link, "quantity": order.quantity, "charge": order.charge, "customer_total": order.customer_total, "status": order.status, "remains": order.remains, "started_at": order.started_at, "finished_at": order.finished_at, "payment": ({"status": payment.status, "payment_code": payment.payment_code, "amount": payment.amount, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None} if payment else None), "created_at": order.created_at.isoformat() if order.created_at else None}
+    return {"id": order.id, "upstream_id": order.upstream_order_id, "platform": order.platform, "service": order.service, "link": order.link, "quantity": order.quantity, "charge": order.charge, "customer_total": order.customer_total, "status": order.status, "remains": order.remains, "started_at": order.started_at, "finished_at": order.finished_at, "payment": ({"status": payment.status, "payment_code": payment.payment_code, "amount": payment.amount, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "admin_note": payment.admin_note, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None} if payment else None), "created_at": order.created_at.isoformat() if order.created_at else None}
 
 
 def payment_instructions():
@@ -309,19 +319,43 @@ def payment_instructions():
     return {"bank_name": bank, "account_name": name, "account_number": number, "method": "Bank transfer"}
 
 
-def send_telegram_alert(message):
+def telegram_send(chat_id, message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
-        return
+        return False
     try:
         from urllib.parse import urlencode
-        data = urlencode({"chat_id": chat_id, "text": message}).encode("utf-8")
+        data = urlencode({"chat_id": str(chat_id), "text": str(message)[:4000]}).encode("utf-8")
         req = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data, method="POST")
-        with urlopen(req, timeout=8) as response:
-            response.read()
+        with urlopen(req, timeout=10) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            return bool(result.get("ok"))
     except Exception:
-        app.logger.exception("Telegram payment notification failed")
+        app.logger.exception("Telegram message delivery failed")
+        return False
+
+
+def send_telegram_alert(message):
+    admin_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if admin_chat:
+        telegram_send(admin_chat, message)
+
+
+def telegram_api(method, payload):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        return None, "TELEGRAM_BOT_TOKEN is missing."
+    try:
+        data = json.dumps(payload).encode("utf-8")
+        req = Request(f"https://api.telegram.org/bot{token}/{method}", data=data, headers={"Content-Type": "application/json"}, method="POST")
+        with urlopen(req, timeout=15) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        if not result.get("ok"):
+            return None, str(result.get("description") or "Telegram API rejected the request.")
+        return result.get("result"), None
+    except Exception as exc:
+        app.logger.exception("Telegram API call failed")
+        return None, str(exc)
 
 
 def submit_paid_order(order):
@@ -468,6 +502,48 @@ def payment_info():
     if not details:
         return jsonify({"enabled": False, "message": "Bank transfer details are being configured. Please try again later."})
     return jsonify({"enabled": True, **details})
+
+
+@app.route("/api/announcements")
+def public_announcements():
+    rows = Announcement.query.filter_by(active=True).order_by(Announcement.created_at.desc()).limit(20).all()
+    return jsonify({"announcements": [{"id": a.id, "title": a.title, "body": a.body, "created_at": a.created_at.isoformat() if a.created_at else None} for a in rows]})
+
+
+@app.route("/telegram/webhook", methods=["POST"])
+def telegram_webhook():
+    setting = db.session.get(Setting, "telegram_webhook_secret")
+    expected = setting.value if setting else ""
+    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not expected or not secrets.compare_digest(expected, supplied):
+        return jsonify({"ok": False}), 403
+    update = request.get_json(silent=True) or {}
+    message = update.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = str(chat.get("id") or "")
+    text = str(message.get("text") or "").strip()
+    if not chat_id or not text:
+        return jsonify({"ok": True})
+    admin_chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if chat_id == admin_chat and text.startswith("/reply "):
+        parts = text.split(" ", 2)
+        if len(parts) < 3 or not parts[1].lstrip("-").isdigit():
+            telegram_send(admin_chat, "Usage: /reply CUSTOMER_CHAT_ID your message")
+        else:
+            ok = telegram_send(parts[1], parts[2])
+            telegram_send(admin_chat, "Reply sent." if ok else "Could not send reply. Check the customer chat ID and bot status.")
+        return jsonify({"ok": True})
+    if text.startswith("/start"):
+        telegram_send(chat_id, "Welcome to ZENITH BOOST Support. Send your question here and our support team will respond. For order issues, include your order number. Never send your password, PIN or OTP.")
+        if chat_id != admin_chat:
+            user = chat.get("username") or chat.get("first_name") or "Telegram customer"
+            send_telegram_alert(f"ZENITH BOOST SUPPORT\nNew customer started a chat.\nName: {user}\nChat ID: {chat_id}\nUse /reply {chat_id} your message to respond.")
+        return jsonify({"ok": True})
+    if chat_id != admin_chat:
+        user = chat.get("username") or chat.get("first_name") or "Customer"
+        send_telegram_alert(f"ZENITH BOOST CUSTOMER MESSAGE\nFrom: {user}\nChat ID: {chat_id}\n\n{text[:3000]}\n\nReply with: /reply {chat_id} your message")
+        telegram_send(chat_id, "Your message has been sent to ZENITH BOOST Support. We'll reply here as soon as possible.")
+    return jsonify({"ok": True})
 
 
 @app.route("/api/orders", methods=["POST"])
@@ -625,6 +701,8 @@ def admin_confirm_payment(payment_id):
     payment.verified_at = utcnow()
     order.status = "Payment Verified - Submitting"
     db.session.commit()
+    customer = db.session.get(User, order.user_id)
+    send_telegram_alert(f"ZENITH BOOST PAYMENT ACCEPTED\nOrder: #{order.id}\nCustomer: {customer.email if customer else order.user_id}\nAmount: NGN {payment.amount:.2f}")
     ok, api_error = submit_paid_order(order)
     if not ok:
         return jsonify({"message": "Payment verified, but provider submission needs attention: " + api_error["message"], "payment_status": payment.status, "order_status": order.status, "order_id": order.id}), 502
@@ -648,7 +726,9 @@ def admin_reject_payment(payment_id):
     if order:
         order.status = "Payment Rejected"
     db.session.commit()
-    return jsonify({"message": "Payment rejected. The customer will see the updated status."})
+    customer = db.session.get(User, order.user_id) if order else None
+    send_telegram_alert(f"ZENITH BOOST PAYMENT DECLINED\nOrder: #{order.id if order else payment.order_id}\nCustomer: {customer.email if customer else 'Unknown'}\nReason: {payment.admin_note}")
+    return jsonify({"message": "Payment declined. The customer will see the status and reason in their order details."})
 
 
 @app.route("/api/admin/orders/<int:order_id>/retry-provider", methods=["POST"])
@@ -670,6 +750,61 @@ def admin_retry_provider(order_id):
     if not ok:
         return jsonify({"message": api_error["message"], "status": order.status}), 502
     return jsonify({"message": "Provider order submitted.", "provider_order_id": order.upstream_order_id, "status": order.status})
+
+
+@app.route("/api/admin/announcements", methods=["GET", "POST"])
+def admin_announcements():
+    admin, error = admin_required()
+    if error:
+        return error
+    if request.method == "GET":
+        rows = Announcement.query.order_by(Announcement.created_at.desc()).limit(100).all()
+        return jsonify({"announcements": [{"id": a.id, "title": a.title, "body": a.body, "active": a.active, "created_at": a.created_at.isoformat() if a.created_at else None} for a in rows]})
+    data = request.get_json(silent=True) or {}
+    title = str(data.get("title") or "").strip()
+    body = str(data.get("body") or "").strip()
+    if not title or len(title) > 160 or not body or len(body) > 5000:
+        return jsonify({"message": "Enter a title (1–160 characters) and announcement (1–5000 characters)."}), 400
+    item = Announcement(title=title, body=body, active=True)
+    db.session.add(item)
+    db.session.commit()
+    send_telegram_alert(f"ZENITH BOOST ANNOUNCEMENT PUBLISHED\n{title}\n\n{body[:2500]}")
+    return jsonify({"message": "Announcement published.", "id": item.id}), 201
+
+
+@app.route("/api/admin/announcements/<int:announcement_id>", methods=["DELETE", "POST"])
+def manage_announcement(announcement_id):
+    admin, error = admin_required()
+    if error:
+        return error
+    item = db.session.get(Announcement, announcement_id)
+    if not item:
+        return jsonify({"message": "Announcement not found."}), 404
+    if request.method == "DELETE":
+        item.active = False
+    else:
+        item.active = not item.active
+    db.session.commit()
+    return jsonify({"message": "Announcement hidden." if not item.active else "Announcement published.", "active": item.active})
+
+
+@app.route("/api/admin/telegram/setup-webhook", methods=["POST"])
+def setup_telegram_webhook():
+    admin, error = admin_required()
+    if error:
+        return error
+    if not os.environ.get("TELEGRAM_BOT_TOKEN") or not os.environ.get("TELEGRAM_CHAT_ID"):
+        return jsonify({"message": "Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Render first."}), 503
+    secret = db.session.get(Setting, "telegram_webhook_secret")
+    if not secret:
+        secret = Setting(key="telegram_webhook_secret", value=secrets.token_urlsafe(32))
+        db.session.add(secret)
+        db.session.commit()
+    webhook_url = request.host_url.rstrip("/") + "/telegram/webhook"
+    result, error_message = telegram_api("setWebhook", {"url": webhook_url, "secret_token": secret.value, "allowed_updates": ["message"], "drop_pending_updates": False})
+    if error_message:
+        return jsonify({"message": "Telegram webhook setup failed: " + error_message}), 502
+    return jsonify({"message": "Telegram support webhook connected.", "webhook_url": webhook_url, "configured": bool(result)})
 
 
 @app.route("/api/admin/overview")
