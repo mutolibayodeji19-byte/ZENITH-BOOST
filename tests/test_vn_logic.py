@@ -47,13 +47,16 @@ def test_customer_errors_do_not_leak_provider_names():
         assert "novasolution" not in msg and "provider" not in msg and "api" not in msg
 
 
-def test_parse_session_requires_phone_and_id_and_never_invents():
+def test_parse_session_needs_a_traceable_id_and_never_invents():
     ok = L.parse_session_payload({"session": {"id": "s_1", "phone_number": "+15551234567", "status": "waiting", "expires_at": "2026-12-18T10:00:00Z"}})
     assert ok["raw_ok"] and ok["provider_session_id"] == "s_1" and ok["phone_number"] == "+15551234567"
     assert ok["expires_at"].year == 2026 and ok["expires_at"].tzinfo is not None
-    no_phone = L.parse_session_payload({"id": "s_2", "status": "ok"})
-    assert not no_phone["raw_ok"] and no_phone["phone_number"] is None
-    no_expiry = L.parse_session_payload({"id": "s_3", "phone": "+2348000000000"})
+    # an order-style response: the bare id is NOT treated as a session id; number is the order number; no phone yet
+    pend = L.parse_session_payload({"order": {"id": 99, "number": "MC260913ABCDEF", "status": "processing", "total_minor": 80000}})
+    assert pend["raw_ok"] and pend["provider_order_number"] == "MC260913ABCDEF" and pend["provider_session_id"] is None and pend["phone_number"] is None
+    assert not L.parse_session_payload({"ok": True})["raw_ok"]
+    assert L.parse_session_payload({"id": "x"})["provider_session_id"] is None
+    no_expiry = L.parse_session_payload({"session": {"id": "s_3"}, "phone": "+2348000000000"})
     assert no_expiry["expires_at"] is None and no_expiry["raw_ok"]
     assert not L.parse_session_payload("garbage")["raw_ok"] and not L.parse_session_payload(None)["raw_ok"]
 

@@ -23,7 +23,7 @@ def fake_nova(path, method="GET", body=None, timeout=30):
     calls.append((method, path, body))
     if path.startswith("/catalog/numbers"):
         return CATALOG, None
-    if path == "/numbers/sessions" and method == "POST":
+    if path == "/orders" and method == "POST":
         return state["create"]
     if path.endswith("/poll"):
         return state["poll"]
@@ -70,7 +70,7 @@ def test_price_snapshot_and_no_purchase_at_order_creation():
     assert r.status_code == 201
     o = r.get_json()["order"]
     assert o["price_kobo"] == 50000 and o["price_ngn"] == 500.0
-    assert not any(m == "POST" and p == "/numbers/sessions" for m, p, _ in calls)
+    assert not any(m == "POST" and p == "/orders" for m, p, _ in calls)
 
 
 def test_browser_price_ignored_and_out_of_stock_blocked():
@@ -85,7 +85,7 @@ def test_get_number_blocked_before_payment_verified():
     c = client("u3@example.com")
     oid = new_order(c).get_json()["order"]["id"]
     assert c.post(f"/api/virtual-numbers/orders/{oid}/activate", json={}).status_code == 409
-    assert not any(p == "/numbers/sessions" and m == "POST" for m, p, _ in calls)
+    assert not any(p == "/orders" and m == "POST" for m, p, _ in calls)
 
 
 def test_full_flow_duplicate_activation_and_poll():
@@ -93,15 +93,15 @@ def test_full_flow_duplicate_activation_and_poll():
     c = client("u4@example.com")
     oid = new_order(c).get_json()["order"]["id"]
     pay_and_verify(c, admin, oid)
-    assert not any(p == "/numbers/sessions" and m == "POST" for m, p, _ in calls)  # verification never buys
+    assert not any(p == "/orders" and m == "POST" for m, p, _ in calls)  # verification never buys
     o = c.get(f"/api/virtual-numbers/orders/{oid}").get_json()["order"]
     assert o["can_get_number"] and o["verified_message"] == "Your payment has been verified. Tap Get Number whenever you're ready."
     r1 = c.post(f"/api/virtual-numbers/orders/{oid}/activate", json={})
     r2 = c.post(f"/api/virtual-numbers/orders/{oid}/activate", json={})
     assert r1.status_code == 200 and r1.get_json()["order"]["phone_number"] == "+15550001"
     assert r2.get_json().get("duplicate") is True
-    assert sum(1 for m, p, b in calls if m == "POST" and p == "/numbers/sessions") == 1
-    assert [b for m, p, b in calls if p == "/numbers/sessions"][0] == {"type": "numbers", "service_id": 12}
+    assert sum(1 for m, p, b in calls if m == "POST" and p == "/orders") == 1
+    assert [b for m, p, b in calls if p == "/orders"][0] == {"type": "numbers", "service_id": 12}
     zb.db.session.remove()
     p = c.post(f"/api/virtual-numbers/orders/{oid}/poll", json={}).get_json()
     assert p["order"]["messages"][0]["otp"] == "123456"
@@ -116,9 +116,9 @@ def test_timeout_marks_uncertain_and_blocks_retry():
     state["create"] = (None, {"status": 503, "message": "timeout", "retry_safe": False})
     r = c.post(f"/api/virtual-numbers/orders/{oid}/activate", json={})
     assert r.get_json()["order"]["order_status"] == "Submission Uncertain"
-    n = sum(1 for m, p, b in calls if m == "POST" and p == "/numbers/sessions")
+    n = sum(1 for m, p, b in calls if m == "POST" and p == "/orders")
     c.post(f"/api/virtual-numbers/orders/{oid}/activate", json={})
-    assert sum(1 for m, p, b in calls if m == "POST" and p == "/numbers/sessions") == n  # no second purchase
+    assert sum(1 for m, p, b in calls if m == "POST" and p == "/orders") == n  # no second purchase
 
 
 def test_definite_provider_rejection_keeps_payment_and_allows_retry():
@@ -133,7 +133,7 @@ def test_definite_provider_rejection_keeps_payment_and_allows_retry():
 def test_unrecognised_provider_response_never_shows_fake_number():
     admin = client("admin@example.com"); c = client("u7@example.com")
     oid = new_order(c).get_json()["order"]["id"]; pay_and_verify(c, admin, oid)
-    state["create"] = ({"ok": True}, None)
+    state["create"] = ({"ok": True}, None)  # no id at all -> uncertain
     o = c.post(f"/api/virtual-numbers/orders/{oid}/activate", json={}).get_json()["order"]
     assert o["order_status"] == "Submission Uncertain" and o["phone_number"] is None
 
