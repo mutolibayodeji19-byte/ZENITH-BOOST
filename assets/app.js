@@ -576,7 +576,7 @@ function paintNumber(o) {
   } else {
     const active = s === 'Active';
     body = `<div class="card stack enter">
-      <div><div class="tag">Your number</div><div class="phone">${esc(o.phone_number || '—')}</div></div>
+      <div><div class="tag">Your number</div><div class="phone">${o.phone_number ? esc(o.phone_number) : '<span class="muted" style="font-size:18px">Assigning your number…</span>'}</div></div>
       ${o.phone_number ? `<button class="btn" data-act="copy" data-v="${esc(o.phone_number)}">${ic('copy')} Copy number</button>` : ''}
       <dl class="kv"><dt>Service</dt><dd>${esc(o.service_name)}</dd><dt>Country</dt><dd>${esc(o.country || '—')}</dd><dt>Status</dt><dd>${badge(o.activation_status || s)}</dd>${o.expires_at ? `<dt>${active ? 'Time left' : 'Expiry'}</dt><dd><span class="countdown" id="cd" data-exp="${esc(o.expires_at)}">${active ? '' : esc(ftime(o.expires_at))}</span></dd>` : ''}</dl></div>
       <div class="card stack enter"><div class="row between"><h2>Messages</h2>${active ? `<button class="btn sm" data-act="npoll">Refresh messages</button>` : ''}</div>${msgList(o)}</div>
