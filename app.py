@@ -1,4 +1,5 @@
 import csv
+import gzip
 import io
 import json
 import hashlib
@@ -6,6 +7,8 @@ import os
 import threading
 import time
 import uuid
+from collections import defaultdict, deque
+from functools import wraps
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, quote
@@ -21,9 +24,9 @@ CACHE_SECONDS = 110
 PRICE_MULTIPLIER = 1.5  # Existing Lytax pricing
 FIXED_MARKUP_PERCENT = 50.0  # Existing Lytax markup
 NOVA_API_BASE = "https://www.novasolution.ng/api/v1"
-NOVA_PRICE_MULTIPLIER = 2.0  # NovaSolution 100% markup
 
-app = Flask(__name__, static_folder=".", static_url_path="")
+# Only ./assets is public. (Previously the whole project folder was served, exposing source files.)
+app = Flask(__name__, static_folder="assets", static_url_path="/assets")
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///zenith_boost.db")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
@@ -35,6 +38,7 @@ app.config.update(
     SQLALCHEMY_DATABASE_URI=DATABASE_URL,
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True},
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 30,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="None",
     SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "true").lower() == "true",
@@ -175,13 +179,14 @@ with app.app_context():
                 db.session.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{name}" {definition}'))
     db.session.commit()
     if db.engine.dialect.name == "postgresql":
-        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN service TYPE VARCHAR(255)'))
-        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN platform TYPE VARCHAR(60)'))
-        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN link TYPE VARCHAR(1000)'))
-        db.session.execute(text('ALTER TABLE "order" ALTER COLUMN status TYPE VARCHAR(60)'))
-        db.session.execute(text('ALTER TABLE service ALTER COLUMN name TYPE VARCHAR(180)'))
-        db.session.execute(text('ALTER TABLE service ALTER COLUMN platform TYPE VARCHAR(60)'))
-        db.session.execute(text('ALTER TABLE service ALTER COLUMN category TYPE VARCHAR(100)'))
+        # Only widen a column when it is actually narrower. Running ALTER TYPE on every boot
+        # takes an exclusive table lock and slowed every deploy/cold start.
+        wanted = [("order", "service", 255), ("order", "platform", 60), ("order", "link", 1000), ("order", "status", 60),
+                  ("service", "name", 180), ("service", "platform", 60), ("service", "category", 100)]
+        for table, col, size in wanted:
+            for c in inspector.get_columns(table):
+                if c["name"] == col and getattr(c["type"], "length", None) is not None and c["type"].length < size:
+                    db.session.execute(text(f'ALTER TABLE "{table}" ALTER COLUMN "{col}" TYPE VARCHAR({size})'))
     db.session.commit()
     db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_order_request_id ON "order" (request_id)'))
     db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_order_upstream_id ON "order" (upstream_order_id)'))
@@ -197,6 +202,56 @@ with app.app_context():
 
 _catalog_lock = threading.Lock()
 _catalog_cache = {"expires": 0, "items": None}
+
+
+# ---------------- small shared helpers ----------------
+_rate_hits = defaultdict(deque)
+_rate_lock = threading.Lock()
+
+
+def rate_limit(name, limit, window):
+    """Sliding-window limiter keyed by user (or IP). In-memory: per worker process."""
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            ident = session.get("user_id") or (request.headers.get("X-Forwarded-For", request.remote_addr or "?").split(",")[0].strip())
+            key = (name, ident)
+            now = time.monotonic()
+            with _rate_lock:
+                q = _rate_hits[key]
+                while q and now - q[0] > window:
+                    q.popleft()
+                if len(q) >= limit:
+                    return jsonify({"message": "Too many attempts. Please wait a moment and try again."}), 429
+                q.append(now)
+                if len(_rate_hits) > 5000:
+                    for k in [k for k, v in _rate_hits.items() if not v][:1000]:
+                        _rate_hits.pop(k, None)
+            return fn(*args, **kwargs)
+        return wrapper
+    return deco
+
+
+_last_sync = {}
+
+
+def _sync_due(order_id, every=20):
+    now = time.monotonic()
+    if now - _last_sync.get(order_id, 0) < every:
+        return False
+    _last_sync[order_id] = now
+    if len(_last_sync) > 5000:
+        _last_sync.clear()
+    return True
+
+
+def run_async(fn, *args):
+    def runner():
+        try:
+            fn(*args)
+        except Exception:
+            app.logger.exception("background task failed")
+    threading.Thread(target=runner, daemon=True).start()
 
 
 def provider_error_message(code, payload=None):
@@ -255,7 +310,8 @@ def nova_mode_live():
     return os.environ.get("MONEYCODES_MODE", "sandbox").strip().lower() == "live" and os.environ.get("MONEYCODES_KEY", "").strip().startswith(("sk_live_", "cp_live_"))
 
 
-def nova_api_call(path, method="GET", body=None, idempotency_key=None):
+def nova_api_call(path, method="GET", body=None, timeout=30):
+    """NovaSolution Virtual Numbers only. No undocumented headers (no idempotency key)."""
     key = os.environ.get("MONEYCODES_KEY", "").strip()
     if not key:
         return None, {"status": 503, "message": "NovaSolution API key is not configured."}
@@ -264,11 +320,9 @@ def nova_api_call(path, method="GET", body=None, idempotency_key=None):
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    if idempotency_key:
-        headers["Idempotency-Key"] = str(idempotency_key)
     req = Request(NOVA_API_BASE + path, data=data, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=30) as response:
+        with urlopen(req, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
             return (json.loads(raw) if raw else {}), None
     except HTTPError as exc:
@@ -276,113 +330,82 @@ def nova_api_call(path, method="GET", body=None, idempotency_key=None):
             payload = json.loads(exc.read().decode("utf-8"))
         except Exception:
             payload = {}
-        message = str(payload.get("message") or payload.get("error") or f"NovaSolution returned HTTP {exc.code}.")
-        return None, {"status": exc.code, "message": message, "retry_safe": exc.code in (400, 401, 403, 404, 409, 422, 429)}
-    except (URLError, TimeoutError) as exc:
-        return None, {"status": 503, "message": "Could not reach NovaSolution. Check provider order status before retrying.", "retry_safe": False}
+        message = str(payload.get("message") or payload.get("error") or f"HTTP {exc.code}")
+        return None, {"status": exc.code, "message": message, "retry_safe": 400 <= exc.code < 500}
+    except (URLError, TimeoutError, OSError):
+        return None, {"status": 503, "message": "Could not reach the number supplier.", "retry_safe": False}
     except (ValueError, UnicodeDecodeError):
-        return None, {"status": 502, "message": "NovaSolution returned an invalid response.", "retry_safe": False}
+        return None, {"status": 502, "message": "Invalid response from the number supplier.", "retry_safe": False}
 
 
-def fetch_nova_catalog():
-    if not nova_mode_live():
-        return [], None
-    all_rows = []
-    page = 1
-    for _ in range(10):
-        payload, error = nova_api_call(f"/catalog/smm?page={page}&per_page=80")
-        if error:
-            return (all_rows, error) if all_rows else (None, error)
-        services = payload.get("services")
-        if not isinstance(services, list):
-            return (all_rows, {"status": 502, "message": "NovaSolution catalogue response did not contain a services list."}) if all_rows else (None, {"status": 502, "message": "NovaSolution catalogue response did not contain a services list."})
-        categories = payload.get("categories") if isinstance(payload.get("categories"), list) else []
-        default_category = str(categories[0]) if len(categories) == 1 else "Social Media"
-        for item in services:
-            try:
-                raw_id = str(item["id"])
-                minor = float(item["price_minor"])
-                if minor < 0:
-                    continue
-                billing = str(item.get("billing_unit") or "per_thousand").lower()
-                if billing not in ("per_thousand", "per_1000", "1000"):
-                    continue
-                provider_ngn = minor / 100.0  # Nova prices are NGN kobo per 1,000.
-                name = str(item.get("name") or "NovaSolution service")[:180]
-                category = str(item.get("category") or item.get("platform") or default_category)[:100]
-                platform = str(item.get("platform") or category or "Social Media")[:60]
-                all_rows.append({
-                    "id": "nova:" + raw_id,
-                    "provider_id": raw_id,
-                    "provider": "novasolution",
-                    "name": name,
-                    "platform": platform,
-                    "category": category,
-                    "base_price_per_1000": provider_ngn,
-                    "price_per_1000": round(provider_ngn * NOVA_PRICE_MULTIPLIER, 4),
-                    "currency": "NGN",
-                    "min": int(item.get("min_qty") or 1),
-                    "max": int(item.get("max_qty") or 100000000),
-                    "refill": bool(item.get("refill", False)),
-                })
-            except (KeyError, TypeError, ValueError):
-                continue
-        has_more = bool(payload.get("has_more"))
-        if not has_more:
-            break
-        page += 1
-    return all_rows, None
+def _build_lytax_catalog():
+    """Fetch the Lytax catalogue and upsert Service rows with one query + one commit."""
+    payload, error = api_call("/services")
+    if error:
+        return None, error
+    remote = payload.get("services")
+    if not isinstance(remote, list):
+        return None, {"status": 502, "message": "Lytax catalogue response was invalid."}
+    existing = {r.service_key: r for r in Service.query.all()}
+    combined = []
+    for item in remote:
+        try:
+            sid = str(item["id"])
+            price = float(item["price_per_1000"])
+            fields = dict(platform=str(item.get("platform") or "Other"), name=str(item.get("name") or "Service"), category=str(item.get("category") or "Other"),
+                          min_quantity=int(item.get("min") or 1), max_quantity=int(item.get("max") or 100000000), price_per_1000=price,
+                          provider_service_id=sid, refill=bool(item.get("refill")), currency=str(item.get("currency") or "NGN"), active=True)
+            row = existing.get(sid)
+            if row is None:
+                row = Service(service_key=sid, **fields)
+                db.session.add(row)
+            else:
+                for k, v in fields.items():
+                    if getattr(row, k) != v:
+                        setattr(row, k, v)
+            combined.append({"id": sid, "name": row.name, "platform": row.platform, "category": row.category, "price_per_1000": selling_price(price), "base_price_per_1000": price, "currency": row.currency, "min": row.min_quantity, "max": row.max_quantity, "refill": row.refill, "provider": "lytax"})
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not combined:
+        return None, {"status": 502, "message": "Lytax returned no usable services."}
+    db.session.commit()
+    return combined, None
+
+
+def _background_refresh():
+    with app.app_context():
+        try:
+            refresh_catalog(force=True)
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("background catalogue refresh failed")
 
 
 def refresh_catalog(force=False):
+    """Cached Lytax catalogue. Stale data is served instantly while a refresh runs in the background."""
     now = time.monotonic()
+    cached = _catalog_cache["items"]
+    if not force and cached is not None:
+        if now < _catalog_cache["expires"]:
+            return cached, None
+        if _catalog_lock.acquire(blocking=False):  # someone else refreshing? just serve stale
+            _catalog_lock.release()
+            _catalog_cache["expires"] = now + 15  # debounce
+            run_async(_background_refresh)
+        return cached, None
     with _catalog_lock:
+        now = time.monotonic()
         if not force and _catalog_cache["items"] is not None and now < _catalog_cache["expires"]:
             return _catalog_cache["items"], None
-
-        combined = []
-        errors = []
-        lytax_payload, lytax_error = api_call("/services")
-        if not lytax_error:
-            remote = lytax_payload.get("services")
-            if isinstance(remote, list):
-                for item in remote:
-                    try:
-                        sid = str(item["id"])
-                        price = float(item["price_per_1000"])
-                        row = Service.query.filter_by(service_key=sid).first()
-                        if row is None:
-                            row = Service(service_key=sid, platform=str(item.get("platform") or "Other"), name=str(item.get("name") or "Service"), category=str(item.get("category") or "Other"), min_quantity=int(item.get("min") or 1), max_quantity=int(item.get("max") or 100000000), price_per_1000=price, provider_service_id=sid, refill=bool(item.get("refill")), currency=str(item.get("currency") or "NGN"), active=True)
-                            db.session.add(row)
-                        else:
-                            row.platform = str(item.get("platform") or "Other")
-                            row.name = str(item.get("name") or "Service")
-                            row.category = str(item.get("category") or "Other")
-                            row.min_quantity = int(item.get("min") or 1)
-                            row.max_quantity = int(item.get("max") or 100000000)
-                            row.price_per_1000 = price
-                            row.provider_service_id = sid
-                            row.refill = bool(item.get("refill"))
-                            row.currency = str(item.get("currency") or "NGN")
-                            row.active = True
-                        combined.append({"id": sid, "name": row.name, "platform": row.platform, "category": row.category, "price_per_1000": selling_price(price), "base_price_per_1000": price, "currency": row.currency, "min": row.min_quantity, "max": row.max_quantity, "refill": row.refill, "provider": "lytax"})
-                    except (KeyError, TypeError, ValueError):
-                        continue
-            else:
-                errors.append({"status": 502, "message": "Lytax catalogue response was invalid."})
-        else:
-            errors.append(lytax_error)
-
-        # NovaSolution Virtual Numbers is a separate catalogue and is never mixed into Lytax SMM services.
-
-        if combined:
-            db.session.commit()
-            _catalog_cache["items"] = combined
-            _catalog_cache["expires"] = now + CACHE_SECONDS
-            return combined, None
+        items, error = _build_lytax_catalog()
+        if items:
+            _catalog_cache["items"] = items
+            _catalog_cache["expires"] = time.monotonic() + CACHE_SECONDS
+            return items, None
+        db.session.rollback()
         if _catalog_cache["items"] is not None:
             return _catalog_cache["items"], None
-        return None, (errors[0] if errors else {"status": 503, "message": "No provider catalogues are currently available."})
+        return None, error or {"status": 503, "message": "The service catalogue is currently unavailable."}
 
 
 def current_user():
@@ -406,9 +429,10 @@ def admin_required():
     return user, None
 
 
-def order_json(order):
-    payment = PaymentVerification.query.filter_by(order_id=order.id).first()
-    return {"id": order.id, "upstream_id": order.upstream_order_id, "provider": ("NovaSolution" if str(order.provider_service_id or "").startswith("nova:") else "Lytax"), "platform": order.platform, "service": order.service, "link": order.link, "quantity": order.quantity, "charge": order.charge, "customer_total": order.customer_total, "status": order.status, "remains": order.remains, "started_at": order.started_at, "finished_at": order.finished_at, "payment": ({"status": payment.status, "payment_code": payment.payment_code, "amount": payment.amount, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None} if payment else None), "created_at": order.created_at.isoformat() if order.created_at else None}
+def order_json(order, payment=False):
+    if payment is False:
+        payment = PaymentVerification.query.filter_by(order_id=order.id).first()
+    return {"id": order.id, "upstream_id": order.upstream_order_id, "provider": ("Archived" if str(order.provider_service_id or "").startswith("nova:") else "Lytax"), "platform": order.platform, "service": order.service, "link": order.link, "quantity": order.quantity, "charge": order.charge, "customer_total": order.customer_total, "status": order.status, "remains": order.remains, "started_at": order.started_at, "finished_at": order.finished_at, "payment": ({"status": payment.status, "payment_code": payment.payment_code, "amount": payment.amount, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "admin_note": payment.admin_note if payment.status == "Rejected" else None, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None} if payment else None), "created_at": order.created_at.isoformat() if order.created_at else None}
 
 
 def payment_instructions():
@@ -421,6 +445,10 @@ def payment_instructions():
 
 
 def send_telegram_alert(message):
+    run_async(_send_telegram_alert, message)
+
+
+def _send_telegram_alert(message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
@@ -440,30 +468,8 @@ def submit_paid_order(order):
         return True, None
     if order.status == "Submission uncertain":
         return False, {"message": "Provider submission is uncertain. Check the provider panel before retrying to avoid a duplicate."}
-    is_nova = str(order.provider_service_id or "").startswith("nova:")
-    if is_nova:
-        if not nova_mode_live():
-            return False, {"message": "NovaSolution live ordering is disabled. Check MONEYCODES_MODE=live and the sk_live_ key."}
-        nova_service_id = str(order.provider_service_id).split(":", 1)[1]
-        body = {"type": "smm", "item_id": nova_service_id, "quantity": order.quantity, "payload": {"link": order.link}}
-        order.status = "Submitting to NovaSolution"
-        db.session.commit()
-        payload, api_error = nova_api_call("/orders", "POST", body, idempotency_key=order.request_id)
-        if api_error:
-            order.status = "Submission uncertain" if not api_error.get("retry_safe") else "Submission failed"
-            db.session.commit()
-            return False, api_error
-        remote = payload.get("order") or payload.get("data") or payload
-        remote_id = remote.get("orderNumber") or remote.get("order_number") or remote.get("number") or remote.get("id")
-        if remote_id is None:
-            order.status = "Submission uncertain"
-            db.session.commit()
-            return False, {"message": "NovaSolution response did not include an order number. Check the provider dashboard before retrying."}
-        order.upstream_order_id = "nova:" + str(remote_id)
-        order.charge = float(remote.get("charge", remote.get("price", 0)) or 0)
-        order.status = str(remote.get("status") or "Pending")
-        db.session.commit()
-        return True, None
+    if str(order.provider_service_id or "").startswith("nova:"):
+        return False, {"message": "This order was created for a retired provider and cannot be submitted. Contact the panel owner to resolve it manually."}
 
     body = {"service": order.provider_service_id, "link": order.link, "quantity": order.quantity, "request_id": order.request_id}
     if order.comments:
@@ -570,11 +576,14 @@ def register_telegram_webhook():
         app.logger.exception("Telegram support webhook registration failed")
 
 
+def allowed_origins():
+    return {x.strip() for x in os.environ.get("CORS_ORIGINS", "https://zenith-boost.onrender.com,https://zenith-boost-api.onrender.com,http://localhost:5000,http://127.0.0.1:5000").split(",") if x.strip()}
+
+
 @app.after_request
 def security_headers(response):
     origin = request.headers.get("Origin")
-    allowed = {x.strip() for x in os.environ.get("CORS_ORIGINS", "https://zenith-boost.onrender.com,https://zenith-boost-api.onrender.com,http://localhost:5000,http://127.0.0.1:5000").split(",") if x.strip()}
-    if origin in allowed:
+    if origin in allowed_origins():
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
@@ -586,17 +595,51 @@ def security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    # gzip text responses (the HTML is ~40KB; big win on mobile data)
+    if (response.status_code == 200 and not response.direct_passthrough and "gzip" in request.headers.get("Accept-Encoding", "")
+            and response.mimetype in ("text/html", "text/css", "application/javascript", "text/javascript", "application/json", "image/svg+xml")
+            and "Content-Encoding" not in response.headers):
+        data = response.get_data()
+        if len(data) > 700:
+            body = gzip.compress(data, 5)
+            response.set_data(body)
+            response.headers["Content-Encoding"] = "gzip"
+            response.headers["Content-Length"] = str(len(body))
+            response.headers.add("Vary", "Accept-Encoding")
     return response
+
+
+@app.before_request
+def csrf_guard():
+    """State-changing API calls must be JSON and, when a browser Origin is sent, from an allowed origin.
+
+    The session cookie is SameSite=None (site and API live on different hosts), so a cross-site
+    form POST would carry it. Requiring a JSON content type forces a CORS preflight, and the
+    Origin allow-list rejects hostile origins outright.
+    """
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE") or not request.path.startswith("/api/"):
+        return None
+    if request.path == "/api/telegram/webhook":
+        return None
+    origin = request.headers.get("Origin")
+    if origin and origin not in allowed_origins():
+        return jsonify({"message": "Request blocked."}), 403
+    ctype = (request.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype != "application/json":
+        return jsonify({"message": "Request blocked."}), 415
+    return None
 
 
 @app.route("/")
 def home():
-    return send_from_directory(".", "index.html")
+    return send_from_directory(".", "index.html", max_age=0)
 
 
 @app.route("/admin")
 def admin_page():
-    return send_from_directory(".", "admin.html")
+    return send_from_directory(".", "admin.html", max_age=0)
 
 
 @app.route("/health")
@@ -611,10 +654,17 @@ def health():
 @app.route("/api/announcements")
 def public_announcements():
     rows = Announcement.query.filter_by(active=True).order_by(Announcement.created_at.desc()).limit(20).all()
-    return jsonify({"announcements": [{"id": a.id, "title": a.title, "body": a.body, "created_at": a.created_at.isoformat() if a.created_at else None} for a in rows]})
+    resp = jsonify({"announcements": [{"id": a.id, "title": a.title, "body": a.body, "created_at": a.created_at.isoformat() if a.created_at else None} for a in rows]})
+    resp.headers["Cache-Control"] = "private, max-age=120"
+    return resp
+
+
+def user_payload(user):
+    return {"id": user.id, "username": user.username, "email": user.email, "is_admin": user.is_admin, "created_at": user.created_at.isoformat() if user.created_at else None}
 
 
 @app.route("/api/register", methods=["POST"])
+@rate_limit("register", 8, 600)
 def register():
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip()
@@ -634,19 +684,22 @@ def register():
     db.session.add(user)
     db.session.commit()
     session.clear()
+    session.permanent = True
     session["user_id"] = user.id
-    return jsonify({"message": "Account created successfully.", "username": user.username}), 201
+    return jsonify({"message": "Account created successfully.", "username": user.username, "user": user_payload(user)}), 201
 
 
 @app.route("/api/login", methods=["POST"])
+@rate_limit("login", 10, 300)
 def login():
     data = request.get_json(silent=True) or {}
     user = User.query.filter_by(email=str(data.get("email", "")).strip().lower()).first()
     if not user or not check_password_hash(user.password, str(data.get("password", ""))):
         return jsonify({"message": "Invalid email or password."}), 401
     session.clear()
+    session.permanent = True
     session["user_id"] = user.id
-    return jsonify({"message": "Login successful.", "username": user.username})
+    return jsonify({"message": "Login successful.", "username": user.username, "user": user_payload(user)})
 
 
 @app.route("/api/logout", methods=["POST"])
@@ -660,7 +713,7 @@ def me():
     user, error = auth_required()
     if error:
         return error
-    return jsonify({"id": user.id, "username": user.username, "email": user.email, "is_admin": user.is_admin, "created_at": user.created_at.isoformat()})
+    return jsonify(user_payload(user))
 
 
 @app.route("/api/services")
@@ -668,19 +721,33 @@ def services():
     items, error = refresh_catalog()
     if error:
         return jsonify({"message": error["message"], "services": []}), error["status"]
-    return jsonify({"services": items, "updated_at": utcnow().isoformat(), "multiplier": PRICE_MULTIPLIER})
+    resp = jsonify({"services": items, "updated_at": utcnow().isoformat()})
+    resp.headers["Cache-Control"] = "private, max-age=60"
+    return resp
 
 
 @app.route("/api/wallet")
 @app.route("/api/balance")
 def wallet():
-    user, error = auth_required()
+    # Provider balance is the owner's money: admin only (was visible to every logged-in customer).
+    user, error = admin_required()
     if error:
         return error
     payload, api_error = api_call("/balance")
     if api_error:
         return jsonify({"message": api_error["message"]}), api_error["status"]
     return jsonify({"currency": payload.get("currency", "NGN"), "balance": payload.get("balance", 0), "funding_model": "owner_funded"})
+
+
+@app.route("/api/config")
+def public_config():
+    """Non-secret public settings for the frontend (support links)."""
+    def clean(v):
+        v = (v or "").strip()
+        return v if v.startswith(("https://", "http://")) else ""
+    resp = jsonify({"support": {"telegram": clean(os.environ.get("SUPPORT_TELEGRAM_URL")), "whatsapp": clean(os.environ.get("SUPPORT_WHATSAPP_URL")), "email": os.environ.get("SUPPORT_EMAIL", "").strip()}})
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    return resp
 
 
 @app.route("/api/payment-info")
@@ -784,7 +851,8 @@ def my_orders():
     if error:
         return error
     rows = Order.query.filter_by(user_id=user.id).order_by(Order.created_at.desc()).limit(200).all()
-    return jsonify({"orders": [order_json(o) for o in rows]})
+    pays = {p.order_id: p for p in PaymentVerification.query.filter(PaymentVerification.order_id.in_([o.id for o in rows])).all()} if rows else {}
+    return jsonify({"orders": [order_json(o, pays.get(o.id)) for o in rows]})
 
 
 @app.route("/api/orders/<int:order_id>", methods=["GET"])
@@ -795,13 +863,9 @@ def order_detail(order_id):
     order = Order.query.filter_by(id=order_id, user_id=user.id).first()
     if not order:
         return jsonify({"message": "Order not found."}), 404
-    if order.upstream_order_id:
-        is_nova = str(order.provider_service_id or "").startswith("nova:")
-        if is_nova:
-            nova_order_id = order.upstream_order_id.split(":", 1)[1] if order.upstream_order_id.startswith("nova:") else order.upstream_order_id
-            payload, api_error = nova_api_call("/orders/" + quote(nova_order_id, safe=""))
-        else:
-            payload, api_error = api_call("/orders/" + quote(order.upstream_order_id, safe=""))
+    archived = str(order.provider_service_id or "").startswith("nova:")
+    if order.upstream_order_id and not archived and order.status.lower() not in ("completed", "canceled", "cancelled", "refunded", "partial") and _sync_due(order.id):
+        payload, api_error = api_call("/orders/" + quote(order.upstream_order_id, safe=""))
         if api_error:
             return jsonify({"message": api_error["message"], "order": order_json(order)}), api_error["status"]
         remote = payload.get("order") or payload.get("data") or payload
@@ -821,10 +885,12 @@ def admin_payments():
     if error:
         return error
     rows = PaymentVerification.query.order_by(PaymentVerification.created_at.desc()).limit(500).all()
+    orders = {o.id: o for o in Order.query.filter(Order.id.in_([p.order_id for p in rows])).all()} if rows else {}
+    users = {u.id: u for u in User.query.filter(User.id.in_({o.user_id for o in orders.values()})).all()} if orders else {}
     result = []
     for payment in rows:
-        order = db.session.get(Order, payment.order_id)
-        customer = db.session.get(User, order.user_id) if order else None
+        order = orders.get(payment.order_id)
+        customer = users.get(order.user_id) if order else None
         if order:
             result.append({"id": payment.id, "order_id": order.id, "customer": customer.email if customer else "", "username": customer.username if customer else "", "service": order.service, "quantity": order.quantity, "amount": payment.amount, "payment_code": payment.payment_code, "payment_reference": payment.payment_reference, "sender_name": payment.sender_name, "payment_note": payment.payment_note, "status": payment.status, "order_status": order.status, "created_at": payment.created_at.isoformat() if payment.created_at else None, "submitted_at": payment.submitted_at.isoformat() if payment.submitted_at else None})
     return jsonify({"payments": result})
@@ -907,6 +973,10 @@ def admin_overview():
         "customers": User.query.count(),
         "orders": Order.query.count(),
         "pending_payments": PaymentVerification.query.filter_by(status="Submitted").count(),
+        "vn_pending_payments": virtual_numbers.NumberPaymentVerification.query.filter_by(status="Submitted").count(),
+        "vn_awaiting_get_number": virtual_numbers.NumberOrder.query.filter_by(order_status="Ready").count(),
+        "vn_active": virtual_numbers.NumberOrder.query.filter_by(order_status="Active").count(),
+        "vn_uncertain": virtual_numbers.NumberOrder.query.filter(virtual_numbers.NumberOrder.order_status.in_(["Submission Uncertain", "Submitting"])).count(),
         "markup_percent": FIXED_MARKUP_PERCENT,
         "multiplier": PRICE_MULTIPLIER
     })
@@ -970,7 +1040,9 @@ def admin_orders():
         term = f"%{q}%"
         query = query.join(User).filter(db.or_(Order.service.ilike(term), Order.status.ilike(term), Order.upstream_order_id.ilike(term), User.email.ilike(term)))
     rows = query.order_by(Order.created_at.desc()).limit(1000).all()
-    return jsonify({"orders": [{**order_json(o), "customer": db.session.get(User, o.user_id).email} for o in rows]})
+    pays = {p.order_id: p for p in PaymentVerification.query.filter(PaymentVerification.order_id.in_([o.id for o in rows])).all()} if rows else {}
+    users = {u.id: u for u in User.query.filter(User.id.in_({o.user_id for o in rows})).all()} if rows else {}
+    return jsonify({"orders": [{**order_json(o, pays.get(o.id)), "customer": users[o.user_id].email if o.user_id in users else ""} for o in rows]})
 
 
 @app.route("/api/admin/orders.csv")
@@ -996,22 +1068,8 @@ def admin_refresh_services():
     if api_error:
         return jsonify({"message": api_error["message"]}), api_error["status"]
     return jsonify({
-        "message": "Lytax social-boosting catalogue refreshed. NovaSolution Virtual Numbers is managed separately.",
-        "count": len(items), "lytax_multiplier": PRICE_MULTIPLIER
-    })
-
-
-@app.route("/api/admin/novasolution/status")
-def admin_novasolution_status():
-    admin, error = admin_required()
-    if error:
-        return error
-    key = os.environ.get("MONEYCODES_KEY", "").strip()
-    mode = os.environ.get("MONEYCODES_MODE", "sandbox").strip().lower()
-    return jsonify({
-        "configured": bool(key), "mode": mode, "live_ready": nova_mode_live(),
-        "markup_percent": 100, "multiplier": NOVA_PRICE_MULTIPLIER,
-        "message": "NovaSolution Virtual Numbers catalogue connection is ready." if nova_mode_live() else "Set MONEYCODES_MODE=live and configure your NovaSolution live key in Render."
+        "message": "Social-boosting catalogue refreshed.",
+        "count": len(items)
     })
 
 
@@ -1066,133 +1124,34 @@ def setup_telegram_webhook():
         return jsonify({"message": "Telegram webhook setup failed: " + str(exc)}), 502
 
 
-# ---------------- NovaSolution Virtual Numbers (separate from Lytax SMM) ----------------
-NOVA_NUMBERS_MARKUP = 2.0
-_nova_numbers_cache = {}
-_nova_numbers_lock = threading.Lock()
+import virtual_numbers  # noqa: E402  (also referenced lazily by admin_overview)
+
+virtual_numbers.init(app, db, User, {
+    "utcnow": utcnow, "auth_required": lambda: auth_required(), "admin_required": lambda: admin_required(),
+    "nova_api_call": lambda *a, **k: nova_api_call(*a, **k),  # late-bound so tests can mock the provider
+    "nova_mode_live": lambda: nova_mode_live(), "payment_instructions": lambda: payment_instructions(), "notify": send_telegram_alert, "rate_limit": rate_limit,
+})
+with app.app_context():
+    db.create_all()  # creates the number_* tables only if missing; never alters existing tables
 
 
-def fetch_nova_numbers_catalog(scope="global", country=None, force=False):
-    """Fetch one of NovaSolution's documented number catalogue variants."""
-    if not nova_mode_live():
-        return None, {"status": 503, "message": "NovaSolution Virtual Numbers is not configured for live mode. Check MONEYCODES_MODE=live and the live key in Render."}
-    scope = (scope or "global").strip().lower()
-    country = (country or "").strip().lower()
-    if not scope or len(scope) > 60 or not all(ch.isalnum() or ch in "-_" for ch in scope):
-        return None, {"status": 400, "message": "Invalid catalogue scope."}
-    if country and (len(country) > 60 or not all(ch.isalnum() or ch in "- " for ch in country)):
-        return None, {"status": 400, "message": "Invalid country value."}
-    cache_key = f"{scope}|{country}"
-    now = time.monotonic()
-    with _nova_numbers_lock:
-        cached = _nova_numbers_cache.get(cache_key)
-        if not force and cached and now < cached[0]:
-            return cached[1], None
-    path = "/catalog/numbers?scope=" + quote(scope, safe="")
-    if country:
-        path += "&country=" + quote(country, safe="")
-    payload, error = nova_api_call(path)
-    if error:
-        return None, error
-    if not isinstance(payload, dict):
-        return None, {"status": 502, "message": "NovaSolution returned an invalid numbers catalogue."}
-    raw_services = payload.get("services") if isinstance(payload.get("services"), list) else []
-    services = []
-    for item in raw_services:
-        if not isinstance(item, dict):
-            continue
+def _startup_tasks():
+    """Never block boot or login: webhook registration and the first catalogue fetch run in the background."""
+    time.sleep(2)
+    with app.app_context():
         try:
-            provider_minor = float(item.get("price_minor", 0))
-            if provider_minor < 0:
-                continue
-            provider_price = provider_minor / 100.0  # Nova price_minor is NGN kobo.
-            services.append({
-                "id": item.get("id"),
-                "name": str(item.get("name") or "Virtual number service")[:160],
-                "country": str(item.get("country") or "")[:8],
-                "stock": item.get("stock"),
-                "price_minor": provider_minor,
-                "provider_price_ngn": round(provider_price, 2),
-                "customer_price_ngn": round(provider_price * NOVA_NUMBERS_MARKUP, 2),
-                "server": str(item.get("server") or "")[:100],
-                "server_id": item.get("server_id"),
-                "health": str(item.get("health") or "unknown")[:40],
-                "rank_price_minor": item.get("rank_price_minor"),
-            })
-        except (TypeError, ValueError):
-            continue
-    result = {
-        "scope": scope,
-        "country_filter": country or None,
-        "servers": payload.get("servers") if isinstance(payload.get("servers"), list) else [],
-        "countries": payload.get("countries") if isinstance(payload.get("countries"), list) else [],
-        "services": services,
-        "services_total": int(payload.get("services_total") or len(services)),
-        "select_country": bool(payload.get("select_country", False)),
-        "hint": str(payload.get("hint") or ""),
-        "markup_percent": 100,
-        "updated_at": utcnow().isoformat(),
-    }
-    with _nova_numbers_lock:
-        _nova_numbers_cache[cache_key] = (now + 120, result)
-    return result, None
+            register_telegram_webhook()
+        except Exception:
+            app.logger.exception("startup webhook registration failed")
+        try:
+            refresh_catalog()
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("startup catalogue warm-up failed")
 
 
-def _virtual_numbers_catalog_response(admin_only=False):
-    if admin_only:
-        _, auth_error = admin_required()
-    else:
-        _, auth_error = auth_required()
-    if auth_error:
-        return auth_error
-    scope = request.args.get("scope", "global")
-    country = request.args.get("country", "")
-    force = request.args.get("refresh", "").lower() in ("1", "true", "yes")
-    payload, error = fetch_nova_numbers_catalog(scope, country, force=force)
-    if error:
-        return jsonify({"message": error["message"], "provider_status": error.get("status")}), error.get("status", 502)
-    return jsonify(payload)
-
-
-@app.route("/api/virtual-numbers/catalog")
-def virtual_numbers_catalog():
-    return _virtual_numbers_catalog_response(False)
-
-
-@app.route("/api/admin/virtual-numbers/catalog")
-def admin_virtual_numbers_catalog():
-    return _virtual_numbers_catalog_response(True)
-
-
-@app.route("/api/admin/virtual-numbers/status")
-def admin_virtual_numbers_status():
-    admin, error = admin_required()
-    if error:
-        return error
-    key = os.environ.get("MONEYCODES_KEY", "").strip()
-    mode = os.environ.get("MONEYCODES_MODE", "sandbox").strip().lower()
-    return jsonify({
-        "configured": bool(key), "mode": mode, "live_ready": nova_mode_live(),
-        "markup_percent": 100, "multiplier": NOVA_NUMBERS_MARKUP,
-        "module": "NovaSolution Virtual Numbers",
-        "message": "Virtual-number catalogue connection is ready." if nova_mode_live() else "Set MONEYCODES_MODE=live and configure your NovaSolution live key in Render."
-    })
-
-
-@app.route("/api/admin/virtual-numbers/refresh", methods=["POST"])
-def admin_refresh_virtual_numbers():
-    admin, error = admin_required()
-    if error:
-        return error
-    scope = request.args.get("scope", "global")
-    country = request.args.get("country", "")
-    payload, api_error = fetch_nova_numbers_catalog(scope, country, force=True)
-    if api_error:
-        return jsonify({"message": api_error["message"]}), api_error.get("status", 502)
-    return jsonify({"message": "NovaSolution Virtual Numbers catalogue refreshed.", "services_total": payload["services_total"], "services_loaded": len(payload["services"])})
-
-
-register_telegram_webhook()
+if os.environ.get("DISABLE_STARTUP_TASKS") != "1":
+    run_async(_startup_tasks)
 
 
 if __name__ == "__main__":

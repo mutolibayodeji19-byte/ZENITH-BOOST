@@ -1,52 +1,35 @@
-# ZENITH BOOST — NovaSolution SMM integration
+# ZENITH BOOST
 
-This package preserves the existing Flask shop, customer website, admin dashboard, manual bank-transfer verification, Lytax integration, and database. It adds NovaSolution SMM catalogue/pricing and provider-aware order fulfillment.
+Nigerian digital services marketplace: **Virtual Numbers** (NovaSolution) and **Social Media Boosting** (Lytax).
+Flask + Flask-SQLAlchemy + PostgreSQL on Render. Payment is manual bank transfer (OPay) verified by an admin.
 
-## Pricing
+## Provider split
+- **Lytax** (`API_KEY`) is the only social-media-boosting provider. Markup 50% (1.5x). Unchanged.
+- **NovaSolution** (`MONEYCODES_KEY`, `MONEYCODES_MODE=live`) is used **only** for virtual numbers (`/catalog/numbers`, `/numbers/sessions`, `/poll`, `/cancel`, `/orders`). Markup 100% (2x) in kobo. The NovaSolution SMM integration has been removed.
+- Orders created earlier with a `nova:` service id are kept and shown read-only as "Archived"; nothing is deleted.
 
-- Lytax: existing fixed 50% markup (1.5×).
-- NovaSolution: fixed 100% markup (2×).
-- NovaSolution catalogue uses `price_minor` in kobo per 1,000. Example: `25000` = ₦250 provider cost; customer price = ₦500 per 1,000.
-- No USD conversion is used for NovaSolution SMM prices.
+## Environment variables
+See `.env.example`. Required: `SECRET_KEY`, `DATABASE_URL`, `API_KEY`, `MONEYCODES_KEY`, `MONEYCODES_MODE=live`, `BANK_NAME`, `BANK_ACCOUNT_NAME`, `BANK_ACCOUNT_NUMBER`.
+New and optional: `SUPPORT_TELEGRAM_URL`, `SUPPORT_WHATSAPP_URL`, `SUPPORT_EMAIL`.
+Removed (no longer used): nothing needs deleting, but `ADMIN_API_KEY`/engine settings were never used by the app.
 
-## Render environment
+## Database / migrations
+Safe and automatic on boot: `db.create_all()` creates the new tables `number_order`, `number_payment_verification`, `number_activation_message` **only if missing**. Existing tables, users and orders are not altered or dropped. Do not reset the database.
 
-Keep credentials server-side in the API service environment. Never put API keys in `index.html`, `admin.html`, or any public file.
+## Deploy (Render)
+- Build: `pip install -r requirements.txt`
+- Start: `gunicorn app:app --workers 2 --threads 4 --timeout 60` (already in `Procfile`; the 60s timeout matters for provider calls)
+- Keep your existing PostgreSQL `DATABASE_URL`. Only `/assets` is served publicly now.
 
-For sandbox catalogue testing:
+## Virtual number flow
+Order (no purchase) -> customer pays exact amount + submits reference -> admin verifies in **Number payments** -> customer sees "Your payment has been verified. Tap Get Number whenever you're ready." -> **Get Number** (atomic claim, one provider purchase per order) -> poll for SMS/OTP.
+Timeouts/5xx/unrecognised responses become **Submission Uncertain**: never auto-retried; resolve in admin **Reconciliation**.
+Cancelling never auto-refunds; admin records refunds manually.
 
-- `MONEYCODES_KEY=sk_test_...`
-- `MONEYCODES_MODE=sandbox`
+## Tests
+- `python -m pytest -q tests/test_vn_logic.py` : pure logic (pricing, parsing, failure classification), no dependencies.
+- `python -m pytest -q tests/test_routes.py` : route tests with a mocked provider (needs `pip install -r requirements.txt pytest`).
+- `python tests/ui_customer_check.py` and `python tests/ui_admin_check.py` : browser tests with a mocked API (need Playwright + Chromium).
 
-The admin dashboard has a **Test NovaSolution sandbox catalogue** action. It reads `/catalog/smm` and does not create an order. Sandbox services are deliberately not listed as purchasable on the customer site.
-
-Before accepting real NovaSolution orders, deliberately switch the Render API environment to:
-
-- `MONEYCODES_KEY=sk_live_...`
-- `MONEYCODES_MODE=live`
-
-The backend refuses to submit NovaSolution orders unless both conditions are met. Customer orders still require manual payment submission and admin verification before provider submission. A sandbox key can never submit a live order.
-
-Keep the existing `API_KEY` for Lytax. Do not replace it with the NovaSolution key.
-
-## Deploy
-
-- Build command: `pip install -r requirements.txt`
-- Start command: `gunicorn app:app`
-- Preserve the existing Render PostgreSQL `DATABASE_URL` and all existing environment variables.
-- Do not delete or recreate the production database. The app adds a safe `provider` column to existing orders with a default of `lytax`.
-
-## Files
-
-- `app.py` — Flask API and existing application routes
-- `novasolution_integration.py` — NovaSolution SMM catalogue, price calculation, sandbox test, live-order safety, status lookup
-- `index.html` — customer website
-- `admin.html` — admin dashboard with NovaSolution catalogue test
-- `paystack_wallet.py` — existing optional wallet integration source, retained unchanged
-- `requirements.txt`, `Procfile`, `.env.example`
-
-## Important safety notes
-
-- No provider order is created by the sandbox test.
-- No real payment is auto-approved. Admin must verify the actual bank credit.
-- Do not retry a NovaSolution submission marked uncertain until its presence/absence is checked in the NovaSolution dashboard.
+## Known open item
+NovaSolution has not documented the response bodies of create-session / poll. `vn_logic.parse_session_payload` reads only fields that are present and flags unrecognised responses for admin review instead of guessing. Send the official response schema to tighten it.
