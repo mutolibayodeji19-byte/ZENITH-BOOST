@@ -151,7 +151,7 @@ def customer_error_for_status(status):
         status = 0
     if status == 402:
         return "This service is temporarily unavailable. Your payment is safe - please try again later or contact support."
-    if status in (404, 409, 422, 400):
+    if status in (400, 404, 405, 409, 410, 422):
         return "This number is not available right now. Your payment is safe - please try again shortly or contact support."
     if status == 429:
         return "Too many requests. Please wait a moment and try again."
@@ -225,23 +225,28 @@ def map_provider_status(raw):
 
 
 def parse_session_payload(payload):
-    """Extract the facts we persist from a create-session response.
+    """Extract the facts we persist from a create / poll / order response.
 
-    Returns dict with keys (any may be None): provider_session_id, provider_order_number,
-    phone_number, country, status_text, expires_at, messages. ``raw_ok`` is True only if a
-    phone number AND a session/order identifier were found.
+    Reads only keys that are present; never fabricates. ``raw_ok`` is True when the response
+    carries at least a provider session id or order number (so the purchase is traceable).
+    The phone number is optional: a still-pending activation has none yet and the poll fills it in.
     """
     d = _unwrap(payload)
-    session_id = _first(d, ("session_id", "sessionId", "id"))
-    order_number = _first(d, ("order_number", "orderNumber", "number_order", "order_id"))
+    sess = payload.get("session") if isinstance(payload, dict) and isinstance(payload.get("session"), dict) else None
+    session_id = None
+    if sess:
+        session_id = _first(sess, ("id", "session_id", "sessionId"))
+    if session_id is None:
+        session_id = _first(d, ("session_id", "sessionId"))  # a bare "id" may be an ORDER id, so it is not trusted here
+    order_number = _first(d, ("order_number", "orderNumber"))
     if order_number is None and isinstance(d.get("order"), (dict, str)):
         o = d["order"]
-        order_number = o if isinstance(o, str) else _first(o, ("number", "order_number", "id"))
-    phone = _first(d, ("phone_number", "phoneNumber", "phone", "msisdn", "mobile"))
-    if phone is None:
+        order_number = o if isinstance(o, str) else _first(o, ("number", "order_number", "orderNumber"))
+    if order_number is None and sess is None:
         n = d.get("number")
-        if isinstance(n, (str, int)) and re.fullmatch(r"\+?[\d\s\-()]{6,20}", str(n)):
-            phone = n
+        if isinstance(n, str) and re.search(r"[A-Za-z]", n):
+            order_number = n
+    phone = _first(d, ("phone_number", "phoneNumber", "phone", "msisdn", "mobile"))
     status_text = _first(d, ("status", "state"))
     expires = parse_datetime(_first(d, ("expires_at", "expiresAt", "expiry", "expires")))
     result = {
@@ -253,7 +258,7 @@ def parse_session_payload(payload):
         "expires_at": expires,
         "messages": parse_messages(payload),
     }
-    result["raw_ok"] = bool(result["phone_number"] and (result["provider_session_id"] or result["provider_order_number"]))
+    result["raw_ok"] = bool(result["provider_session_id"] or result["provider_order_number"])
     return result
 
 

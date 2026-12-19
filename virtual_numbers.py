@@ -11,6 +11,9 @@ Money flow (matches the product requirements):
   4. customer taps GET NUMBER -> only then is the provider session created
 """
 import json
+import logging
+import os
+import re
 import threading
 import time
 import uuid
@@ -21,11 +24,22 @@ from sqlalchemy import and_, or_
 
 import vn_logic as L
 
-NOVA_NUMBERS_PATH = "/numbers/sessions"
+NOVA_NUMBERS_PATH = "/numbers/sessions"  # poll / cancel live under this prefix (per the supplied docs)
+# Creating a number: the live API answers 405 to POST /numbers/sessions (that route only allows GET/HEAD).
+# The same account's order creation is POST /orders with a "type" field, so numbers are created there with the
+# confirmed body {"type": "numbers", "service_id": N}. Override with NOVA_NUMBERS_CREATE_PATH if NovaSolution says otherwise.
+DEFAULT_CREATE_PATH = "/orders"
+
+
+def create_path():
+    p = (os.environ.get("NOVA_NUMBERS_CREATE_PATH") or DEFAULT_CREATE_PATH).strip()
+    return p if re.fullmatch(r"/[A-Za-z0-9/_\-]{1,80}", p) else DEFAULT_CREATE_PATH
 CATALOG_TTL = 120  # seconds
 SUBMITTING_STUCK_AFTER = 120  # seconds before a stuck "Submitting" is treated as uncertain
 POLL_MIN_INTERVAL = 3  # seconds between real provider polls per order
 MAX_OPEN_UNPAID = 5
+
+log = logging.getLogger("zenith.vn")
 
 NumberOrder = None
 NumberPaymentVerification = None
@@ -150,6 +164,8 @@ def init(app, db, User, deps):
         if s == L.ST_UNCERTAIN:
             return "We are confirming your number with our supplier. Do not pay again - we will update this order."
         if s == L.ST_ACTIVE:
+            if not o.phone_number:
+                return "Your number is being assigned. This page updates by itself."
             return "Use the number below. Your code will appear here."
         if s == L.ST_COMPLETED:
             return "Completed."
@@ -485,7 +501,10 @@ def init(app, db, User, deps):
         service_id_value = int(order.provider_service_id) if order.provider_service_id.isdigit() else order.provider_service_id
         body = {"type": "numbers", "service_id": service_id_value}
         try:
-            payload, perr = nova_call(NOVA_NUMBERS_PATH, "POST", body, timeout=25)
+            log.info("VN create order=%s service=%s POST %s", order.id, order.provider_service_id, create_path())
+            started = time.monotonic()
+            payload, perr = nova_call(create_path(), "POST", body, timeout=25)
+            log.info("VN create order=%s -> %s in %.1fs", order.id, (perr or {}).get("status", "ok"), time.monotonic() - started)
         except Exception:  # noqa - anything unexpected after a POST may have purchased
             app.logger.exception("VN activate crashed after provider call (order %s)", order.id)
             _mark_uncertain(order.id, "Unexpected error during provider call.")
@@ -508,7 +527,7 @@ def init(app, db, User, deps):
             raw = None
         parsed = L.parse_session_payload(payload)
         if not parsed["raw_ok"]:
-            _mark_uncertain(order.id, "Provider response was not recognised (no phone number / session id). Check provider dashboard.", raw)
+            _mark_uncertain(order.id, "Provider response had no session id or order number. Check the provider dashboard.", raw)
             notify(f"ZENITH BOOST VIRTUAL NUMBER - UNRECOGNISED PROVIDER RESPONSE\nNumber order #{order.id}. Admin review needed.")
             db.session.refresh(order)
             return err(L.customer_error_for_status(0), 202, order=customer_json(order))
@@ -517,7 +536,7 @@ def init(app, db, User, deps):
             order.provider_order_number = parsed["provider_order_number"]
             order.phone_number = parsed["phone_number"]
             order.country = str(parsed["country"])[:60] if parsed.get("country") else order.country
-            order.activation_status = (parsed["status_text"] or "active")[:60]
+            order.activation_status = (parsed["status_text"] or ("active" if parsed["phone_number"] else "pending"))[:60]
             order.expires_at = parsed["expires_at"]  # None when the provider gives none: never invented
             order.activated_at = utcnow()
             order.provider_response = raw
@@ -545,17 +564,25 @@ def init(app, db, User, deps):
         if not order:
             return err("Order not found.", 404)
         sweep_stuck(order)
-        if order.order_status != L.ST_ACTIVE or not order.provider_session_id:
+        if order.order_status != L.ST_ACTIVE or not (order.provider_session_id or order.provider_order_number):
             return jsonify({"order": customer_json(order), "polled": False})
         now = utcnow()
         if order.last_polled_at and (now - order.last_polled_at).total_seconds() < POLL_MIN_INTERVAL:
             return jsonify({"order": customer_json(order), "polled": False, "throttled": True})
         order.last_polled_at = now
         db.session.commit()
-        payload, perr = nova_call(NOVA_NUMBERS_PATH + "/" + str(order.provider_session_id).replace("/", "") + "/poll", "POST", {}, timeout=15)
+        if order.provider_session_id:  # documented poll endpoint
+            payload, perr = nova_call(NOVA_NUMBERS_PATH + "/" + str(order.provider_session_id).replace("/", "") + "/poll", "POST", {}, timeout=15)
+        else:  # no session id was returned: read the order itself (documented GET /orders/{number})
+            payload, perr = nova_call("/orders/" + str(order.provider_order_number).replace("/", ""), timeout=15)
         if perr:
+            log.warning("VN poll order=%s failed status=%s", order.id, perr.get("status"))
             return jsonify({"order": customer_json(order), "polled": False, "message": "Could not refresh messages just now. Your messages are saved - try again in a moment."})
         parsed = L.parse_session_payload(payload)
+        if parsed["phone_number"] and not order.phone_number:
+            order.phone_number = parsed["phone_number"]
+        if parsed["provider_session_id"] and not order.provider_session_id and not NO.query.filter(NO.provider_session_id == parsed["provider_session_id"], NO.id != order.id).first():
+            order.provider_session_id = parsed["provider_session_id"]
         _store_messages(order, parsed["messages"])
         _apply_status(order, parsed)
         db.session.flush()

@@ -31,5 +31,9 @@ Cancelling never auto-refunds; admin records refunds manually.
 - `python -m pytest -q tests/test_routes.py` : route tests with a mocked provider (needs `pip install -r requirements.txt pytest`).
 - `python tests/ui_customer_check.py` and `python tests/ui_admin_check.py` : browser tests with a mocked API (need Playwright + Chromium).
 
+## Number creation endpoint
+`POST /api/v1/numbers/sessions` is rejected by NovaSolution (405, GET/HEAD only), so numbers are created with
+`POST /api/v1/orders` and body `{"type": "numbers", "service_id": N}` (the provider's confirmed body; `/orders` is the same order route the account already used with a `type` field). This is inferred, not from official docs. If NovaSolution gives a different route, set `NOVA_NUMBERS_CREATE_PATH` in Render (default `/orders`). Polling uses `POST /numbers/sessions/{id}/poll` when a session id is returned, otherwise `GET /orders/{number}`.
+
 ## Known open item
 NovaSolution has not documented the response bodies of create-session / poll. `vn_logic.parse_session_payload` reads only fields that are present and flags unrecognised responses for admin review instead of guessing. Send the official response schema to tighten it.
