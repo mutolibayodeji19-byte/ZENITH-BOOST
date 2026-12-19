@@ -474,6 +474,8 @@ def init(app, db, User, deps):
             return err("We are already getting your number. Please do not pay or tap again - this page will update.", 409, order=customer_json(order))
         if order.payment_status != L.PAY_VERIFIED:
             return err("Your payment has not been verified yet.", 409, order=customer_json(order))
+        if os.environ.get("VN_ACTIVATION_ENABLED", "true").strip().lower() in ("false", "0", "no", "off"):
+            return err("Getting numbers is paused for a short while. Your payment is safe and your order is kept - please check back soon.", 503, order=customer_json(order))
         # Atomic claim: exactly one request can move Ready -> Submitting.
         claimed = NO.query.filter(NO.id == order.id, NO.user_id == user.id, NO.payment_status == L.PAY_VERIFIED,
                                   NO.order_status == L.ST_READY, NO.provider_session_id.is_(None)).update(
