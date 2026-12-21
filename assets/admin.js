@@ -220,6 +220,7 @@
     { id: 'overview', title: 'Overview', icon: 'home', group: '' },
     { group: 'Virtual numbers' },
     { id: 'num-payments', title: 'Number payments', icon: 'card', badge: 'vn_pending_payments' },
+    { id: 'num-catalog', title: 'Numbers on/off', icon: 'phone' },
     { id: 'num-orders', title: 'Number orders', icon: 'phone', badge: 'vn_awaiting_get_number', badgeTone: 'quiet' },
     { id: 'activations', title: 'Active activations', icon: 'pulse' },
     { id: 'reconcile', title: 'Reconciliation', icon: 'scale', badge: 'vn_uncertain' },
@@ -466,6 +467,43 @@
     return api('/api/admin/virtual-numbers/status').then(function (s) { return s; }, function () { return { counts: {} }; });
   }
 
+  RENDER['num-catalog'] = function () {
+    var v = S.v('num-catalog', { scope: 'usa', country: '' });
+    var qs = '?scope=' + v.scope + (v.country ? '&country=' + encodeURIComponent(v.country) : '') + (v.fresh ? '&refresh=1' : '');
+    v.fresh = false;
+    return api('/api/admin/virtual-numbers/switch').then(function (sw) {
+      return api('/api/admin/virtual-numbers/catalog' + qs).then(function (c) { return [sw, c, null]; }, function (er) { return [sw, null, er]; });
+    }).then(function (res) {
+      var sw = res[0], c = res[1], er = res[2], on = !!sw.enabled;
+      var top = head('Numbers on/off', 'Switch the customer Numbers tab on or off, and see what the supplier lists with prices.') +
+        '<div class="card card-pad" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px">' +
+        '<div><h2 style="margin:0 0 4px">Numbers are ' + (on ? '<span style="color:var(--ok)">ON</span>' : '<span style="color:var(--bad)">OFF</span>') + '</h2>' +
+        '<p class="muted small" style="margin:0">' + (on ? 'Customers can browse and order numbers.' : 'Customers see: &ldquo;Numbers are not currently available.&rdquo; Paid orders are kept safe.') + '</p></div>' +
+        '<button type="button" class="switch' + (on ? ' on' : '') + '" role="switch" aria-checked="' + on + '" data-act="nc-toggle" data-on="' + (on ? '0' : '1') + '" aria-label="Numbers on or off"><span></span></button></div>';
+      var bar = '<div class="toolbar"><div class="chips" role="group" aria-label="Catalogue">' +
+        '<button class="chip" type="button" data-act="nc-scope" data-v="usa" aria-pressed="' + (v.scope === 'usa') + '">USA</button>' +
+        '<button class="chip" type="button" data-act="nc-scope" data-v="global" aria-pressed="' + (v.scope === 'global') + '">Global</button>' +
+        (v.scope === 'global' && c ? '<select id="ncCountry" class="search" aria-label="Country" style="max-width:220px"><option value="">Choose country</option>' + (c.countries || []).map(function (k) { return '<option value="' + esc(k.value) + '"' + (k.value === v.country ? ' selected' : '') + '>' + esc(k.label) + '</option>'; }).join('') + '</select>' : '') +
+        '</div><div style="display:flex;gap:8px"><button class="btn small" type="button" data-act="nc-refresh">Refresh from supplier</button>' +
+        (c && c.new_count ? '<button class="btn small" type="button" data-act="nc-seen">Mark all as seen</button>' : '') + '</div></div>';
+      if (er) return top + bar + banner('warn', esc(er.message || 'Could not load the supplier catalogue.'));
+      var rows = c.services || [];
+      var note = c.new_count ? banner('info', '<strong>' + c.new_count + ' new</strong> since you last marked this list as seen. New items are shown first.') : '';
+      return top + bar + note + (rows.length ? table([
+        { label: 'Service', render: function (r) { return esc(r.name) + (r.is_new ? ' <span class="badge ok">New</span>' : ''); } },
+        { label: 'Country', render: function (r) { return esc(r.country || '—'); } },
+        { label: 'Stock', cls: 'nowrap', render: function (r) { return r.stock == null ? '—' : esc(r.stock); } },
+        { label: 'Supplier price', cls: 'nowrap', render: function (r) { return money(r.provider_price_ngn); } },
+        { label: 'Customer price', cls: 'nowrap', render: function (r) { return '<strong>' + money(r.price_ngn) + '</strong>'; } },
+        { label: 'Status', render: function (r) { return r.available ? '<span class="badge ok">Available</span>' : '<span class="badge bad">Out of stock</span>'; } }
+      ], rows) : emptyBox(v.scope === 'global' && !v.country ? 'Choose a country' : 'Nothing listed', v.scope === 'global' && !v.country ? 'The global list needs a country picked above.' : 'The supplier returned no numbers.'));
+    });
+  };
+  RENDER['num-catalog'].after = function () {
+    var sel = $('ncCountry');
+    if (sel) sel.addEventListener('change', function () { S.v('num-catalog').country = sel.value; softReload(); });
+  };
+
   RENDER['num-orders'] = function () {
     var v = S.v('num-orders', { state: 'all', q: '' });
     var qs = '?state=' + encodeURIComponent(v.state) + (v.q ? '&q=' + encodeURIComponent(v.q) : '');
@@ -664,6 +702,16 @@
     refresh: function () { load(); },
     'lp-filter': function (d) { S.v('lytax-payments').status = d.v; softReload(); },
     'np-filter': function (d) { S.v('num-payments').status = d.v; softReload(); },
+    'nc-toggle': function (d, btn) {
+      var turnOn = d.on === '1';
+      busy(btn, post('/api/admin/virtual-numbers/switch', { enabled: turnOn }).then(function (r) { toast(turnOn ? 'Numbers are now ON.' : 'Numbers are now OFF.', 'ok'); softReload(); }, fail));
+    },
+    'nc-scope': function (d) { var v = S.v('num-catalog'); v.scope = d.v; v.country = ''; softReload(); },
+    'nc-refresh': function (d, btn) { S.v('num-catalog').fresh = true; softReload(); },
+    'nc-seen': function (d, btn) {
+      var v = S.v('num-catalog');
+      busy(btn, post('/api/admin/virtual-numbers/catalog/seen?scope=' + v.scope + (v.country ? '&country=' + encodeURIComponent(v.country) : '')).then(function () { toast('Marked as seen.', 'ok'); softReload(); }, fail));
+    },
     'no-state': function (d) { S.v('num-orders').state = d.v; softReload(); },
     'svc-more': function () { S.v('lytax-services').all = true; RENDER['lytax-services'].after(); },
     'svc-refresh': function (d, btn) {

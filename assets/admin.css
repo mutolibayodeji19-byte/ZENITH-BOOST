@@ -231,3 +231,10 @@ details.fold>summary{cursor:pointer;font-weight:600;padding:6px 0;color:var(--pr
   *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
   .skel{animation:none}
 }
+
+.switch{position:relative;width:64px;height:36px;border-radius:999px;border:0;background:#c3cddb;cursor:pointer;flex:none;transition:background .2s}
+.switch span{position:absolute;top:4px;left:4px;width:28px;height:28px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .2s}
+.switch.on{background:var(--ok)}
+.switch.on span{transform:translateX(28px)}
+.switch:focus-visible{outline:3px solid var(--primary-soft);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){.switch,.switch span{transition:none}}
